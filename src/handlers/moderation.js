@@ -1,296 +1,237 @@
-// Moderation: /ban /kick /softban /mute /unmute /unban /purge, plus their
-// two setup commands (/modlogs-setup, /access-setup).
+// The /mod commands that act on a member (ban, kick, softban, mute, unmute,
+// unban) or on a channel (purge), plus /setup modlogs and /setup access.
+// The warning commands are in warnings.js.
 //
-// These commands are registered without setDefaultMemberPermissions (see
-// src/commands/definitions.js), so Discord shows them to everyone — access
-// is fully enforced here instead, using each server's Discord permissions
-// plus whatever extra moderation_role was set via /access-setup.
-import { PermissionFlagsBits, MessageFlags } from "discord.js";
-import { getAccessConfig, setAccessConfig, parseRoleMentions, hasModerationAccess } from "../lib/accessConfig.js";
+// Discord shows /mod to everyone (see src/commands/definitions.js), so
+// access is enforced here.
+import { PermissionFlagsBits, MessageFlags, RESTJSONErrorCodes } from "discord.js";
+import { setAccessConfig, parseRoleMentions, requireModerationAccess } from "../lib/accessConfig.js";
 import { notifyUserByDM, buildChannelModEmbed } from "../lib/embeds.js";
+import { fetchOrNull } from "../lib/discord.js";
 import { setModLogConfig, sendModLog } from "../lib/modLog.js";
+import { onCommand } from "../lib/router.js";
 import { ensureSession } from "../lib/session.js";
 
-const REQUIRED_NATIVE_PERMISSION = {
-  ban: PermissionFlagsBits.BanMembers,
-  softban: PermissionFlagsBits.BanMembers,
-  unban: PermissionFlagsBits.BanMembers,
-  kick: PermissionFlagsBits.KickMembers,
-  mute: PermissionFlagsBits.ModerateMembers,
-  unmute: PermissionFlagsBits.ModerateMembers,
+const NO_REASON = "No reason specified";
+const DAY_SECONDS = 86400;
+
+// `check` is the discord.js property that says whether the bot itself can do
+// it. `dm: "before"` is for actions that remove the member: once they are
+// out, the bot shares no server with them and Discord refuses the DM.
+const ACTIONS = {
+  ban: {
+    permission: PermissionFlagsBits.BanMembers,
+    check: "bannable",
+    dm: "before",
+    run: ({ guild, user, reason, options }) =>
+      guild.members.ban(user.id, {
+        deleteMessageSeconds: (options.getInteger("delete_days") ?? 0) * DAY_SECONDS,
+        reason,
+      }),
+  },
+  kick: {
+    permission: PermissionFlagsBits.KickMembers,
+    check: "kickable",
+    dm: "before",
+    needsMember: true,
+    run: ({ member, reason }) => member.kick(reason),
+  },
+  softban: {
+    permission: PermissionFlagsBits.BanMembers,
+    check: "bannable",
+    dm: "before",
+    extra: () => ({ note: "Recent messages were wiped, they can rejoin." }),
+    run: async ({ guild, user, reason, options }) => {
+      await guild.members.ban(user.id, {
+        deleteMessageSeconds: (options.getInteger("delete_days") ?? 1) * DAY_SECONDS,
+        reason: `Softban: ${reason}`.slice(0, 512),
+      });
+      try {
+        await guild.members.unban(user.id, "Softban - automatic unban");
+      } catch (error) {
+        error.userMessage = `<@${user.id}> was banned, but I couldn't unban them afterwards. Use \`/mod unban user_id:${user.id}\`.`;
+        throw error;
+      }
+    },
+  },
+  mute: {
+    permission: PermissionFlagsBits.ModerateMembers,
+    check: "moderatable",
+    dm: "after",
+    needsMember: true,
+    extra: (options) => ({ duration: options.getInteger("minutes", true) }),
+    run: ({ member, reason, options }) => member.timeout(options.getInteger("minutes", true) * 60 * 1000, reason),
+  },
+  unmute: {
+    permission: PermissionFlagsBits.ModerateMembers,
+    check: "moderatable",
+    needsMember: true,
+    run: ({ member, reason }) => member.timeout(null, reason),
+  },
 };
 
-export function registerModerationHandlers(client) {
-  ensureSession();
-  client.on("interactionCreate", async (interaction) => {
-    if (!interaction.isChatInputCommand()) return;
-    if (interaction.commandName !== "modlogs-setup") return;
+// The bot acts with its own rank, so without this a moderator could use it
+// on people Discord wouldn't let them touch. Returns null when it's fine.
+export function whyNotAllowed({ executor, member, user, guild, botId, action }) {
+  if (user.id === executor.id) return "You can't use this on yourself.";
+  if (user.id === botId) return "I can't do that to myself.";
+  if (user.id === guild.ownerId) return "I can't do that to the server's owner.";
+  if (!member) return action.needsMember ? "That user isn't in this server." : null;
+  if (executor.id !== guild.ownerId && executor.roles.highest.comparePositionTo(member.roles.highest) <= 0) {
+    return "You can't do that: their highest role is the same as yours or above it.";
+  }
+  if (!member[action.check]) {
+    return "I can't do that to them. Check that I have the permission and that my role is above theirs.";
+  }
+  return null;
+}
 
-    const logChannel = interaction.options.getChannel("log_channel", true);
+async function runAction(interaction, name) {
+  const action = ACTIONS[name];
+  if (!(await requireModerationAccess(interaction, action.permission))) return;
 
-    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+  const { guild, options } = interaction;
+  const user = options.getUser("user", true);
+  const reason = options.getString("reason") ?? NO_REASON;
+  const member = await fetchOrNull(guild.members.fetch(user.id));
 
-    try {
-      await setModLogConfig(interaction.guild.id, { logChannelId: logChannel.id });
-      await interaction.editReply(
-        `✅ Moderation logs (ban/kick/softban/mute/unmute/unban/warn) will now be sent to <#${logChannel.id}>.`
-      );
-    } catch (error) {
-      console.error("Error setting up modlogs:", error);
-      await interaction.editReply("An error occurred saving the log channel. Check my permissions there.");
-    }
+  const problem = whyNotAllowed({
+    executor: interaction.member,
+    member,
+    user,
+    guild,
+    botId: interaction.client.user.id,
+    action,
   });
+  if (problem) {
+    await interaction.reply({ content: problem, flags: MessageFlags.Ephemeral });
+    return;
+  }
 
-  client.on("interactionCreate", async (interaction) => {
-    if (!interaction.isChatInputCommand()) return;
-    if (interaction.commandName !== "access-setup") return;
+  await interaction.deferReply();
+  const extra = action.extra?.(options) ?? {};
+  const notify = () => notifyUserByDM(name, user, guild, reason, interaction.user, extra);
 
-    const moderationRoleIds = parseRoleMentions(interaction.options.getString("moderation_roles"));
-    const saveCodeRoleIds = parseRoleMentions(interaction.options.getString("save_code_roles"));
-    const codeRoleIds = parseRoleMentions(interaction.options.getString("code_roles"));
-    const clearModerationRoles = interaction.options.getBoolean("clear_moderation_roles");
-    const clearSaveCodeRoles = interaction.options.getBoolean("clear_save_code_roles");
-    const clearCodeRoles = interaction.options.getBoolean("clear_code_roles");
-
-    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
-
-    try {
-      const update = {};
-
-      if (clearModerationRoles) update.moderationRoleIds = [];
-      else if (moderationRoleIds.length) update.moderationRoleIds = moderationRoleIds;
-
-      if (clearSaveCodeRoles) update.saveCodeRoleIds = [];
-      else if (saveCodeRoleIds.length) update.saveCodeRoleIds = saveCodeRoleIds;
-
-      if (clearCodeRoles) update.codeRoleIds = [];
-      else if (codeRoleIds.length) update.codeRoleIds = codeRoleIds;
-
-      const config = await setAccessConfig(interaction.guild.id, update);
-
-      const listOrDefault = (ids, fallback) =>
-        ids?.length ? ids.map((id) => `<@&${id}>`).join(", ") : fallback;
-
-      const summary = [
-        `**Moderation roles:** ${listOrDefault(config.moderationRoleIds, "none (Discord permissions only)")}`,
-        `**save-code/delete-code roles:** ${listOrDefault(config.saveCodeRoleIds, "none (Mods/Admins only)")}`,
-        `**code roles:** ${listOrDefault(
-          config.codeRoleIds,
-          `none configured (defaults to the "Scripter" role name)`
-        )}`,
-      ].join("\n");
-
-      await interaction.editReply(`✅ Access configuration updated.\n${summary}`);
-    } catch (error) {
-      console.error("Error in /access-setup:", error);
-      await interaction.editReply("An error occurred saving the access configuration.");
-    }
-  });
-
-  client.on("interactionCreate", async (interaction) => {
-    if (!interaction.isChatInputCommand()) return;
-
-    const moderationCommands = ["ban", "kick", "softban", "mute", "unmute", "unban"];
-    if (!moderationCommands.includes(interaction.commandName)) return;
-
-    const hasAccess = await hasModerationAccess(
-      interaction.member,
-      REQUIRED_NATIVE_PERMISSION[interaction.commandName]
-    );
-
-    if (!hasAccess) {
-      await interaction.reply({
-        content: "You don't have permission to use this command.",
-        flags: MessageFlags.Ephemeral,
-      });
-      return;
-    }
-
-    const reason = interaction.options.getString("reason") ?? "No reason specified";
-
-    // /unban is different: there's no "in-server" user to select, so it's
-    // handled separately using the ID typed by whoever runs the command.
-    if (interaction.commandName === "unban") {
-      const userId = interaction.options.getString("user_id", true);
-      try {
-        const bannedUser = await interaction.client.users.fetch(userId);
-        await interaction.guild.members.unban(userId, reason);
-        // DM after the unban succeeds, not before.
-        await notifyUserByDM("unban", bannedUser, interaction.guild, reason, interaction.user);
-        const channelEmbed = buildChannelModEmbed(
-          "unban",
-          bannedUser,
-          interaction.guild,
-          reason,
-          interaction.user
-        );
-        await interaction.reply({ embeds: [channelEmbed] });
-        await sendModLog("unban", bannedUser, interaction.guild, reason, interaction.user);
-      } catch (error) {
-        console.error("Error running /unban:", error);
-        await interaction.reply({
-          content: "Couldn't unban that user. Check that the ID is correct and that they're banned.",
-          flags: MessageFlags.Ephemeral,
-        });
-      }
-      return;
-    }
-
-    const targetUser = interaction.options.getUser("user", true);
-
-    try {
-      if (interaction.commandName === "ban") {
-        const deleteDays = interaction.options.getInteger("delete_days") ?? 0;
-        // Perform the ban FIRST, then notify. Sending the DM before the
-        // action succeeds meant a user could get a "you were banned" DM
-        // even when the ban itself later failed (e.g. the bot's role sits
-        // below theirs) — a false notification with nothing behind it.
-        await interaction.guild.members.ban(targetUser.id, {
-          deleteMessageSeconds: deleteDays * 86400,
-          reason,
-        });
-        await notifyUserByDM("ban", targetUser, interaction.guild, reason, interaction.user);
-        const channelEmbed = buildChannelModEmbed(
-          "ban",
-          targetUser,
-          interaction.guild,
-          reason,
-          interaction.user
-        );
-        await interaction.reply({ embeds: [channelEmbed] });
-        await sendModLog("ban", targetUser, interaction.guild, reason, interaction.user);
-      }
-
-      if (interaction.commandName === "kick") {
-        const member = await interaction.guild.members.fetch(targetUser.id);
-        await member.kick(reason);
-        await notifyUserByDM("kick", targetUser, interaction.guild, reason, interaction.user);
-        const channelEmbed = buildChannelModEmbed(
-          "kick",
-          targetUser,
-          interaction.guild,
-          reason,
-          interaction.user
-        );
-        await interaction.reply({ embeds: [channelEmbed] });
-        await sendModLog("kick", targetUser, interaction.guild, reason, interaction.user);
-      }
-
-      if (interaction.commandName === "softban") {
-        // Softban already wipes the user's recent messages since it bans them
-        // (with deleteMessageSeconds) and immediately unbans them.
-        const deleteDays = interaction.options.getInteger("delete_days") ?? 1;
-        await interaction.guild.members.ban(targetUser.id, {
-          deleteMessageSeconds: deleteDays * 86400,
-          reason: `Softban: ${reason}`,
-        });
-        await interaction.guild.members.unban(targetUser.id, "Softban - automatic unban");
-        await notifyUserByDM("softban", targetUser, interaction.guild, reason, interaction.user);
-        const channelEmbed = buildChannelModEmbed(
-          "softban",
-          targetUser,
-          interaction.guild,
-          reason,
-          interaction.user,
-          { note: "Recent messages were wiped, they can rejoin." }
-        );
-        await interaction.reply({ embeds: [channelEmbed] });
-        await sendModLog("softban", targetUser, interaction.guild, reason, interaction.user, {
-          note: "Recent messages were wiped, they can rejoin.",
-        });
-      }
-
-      if (interaction.commandName === "mute") {
-        const minutes = interaction.options.getInteger("minutes", true);
-        const member = await interaction.guild.members.fetch(targetUser.id);
-        await member.timeout(minutes * 60 * 1000, reason);
-        await notifyUserByDM("mute", targetUser, interaction.guild, reason, interaction.user, {
-          duration: minutes,
-        });
-        const channelEmbed = buildChannelModEmbed(
-          "mute",
-          targetUser,
-          interaction.guild,
-          reason,
-          interaction.user,
-          { duration: minutes }
-        );
-        await interaction.reply({ embeds: [channelEmbed] });
-        await sendModLog("mute", targetUser, interaction.guild, reason, interaction.user, { duration: minutes });
-      }
-
-      if (interaction.commandName === "unmute") {
-        const member = await interaction.guild.members.fetch(targetUser.id);
-        await member.timeout(null, reason);
-        const channelEmbed = buildChannelModEmbed(
-          "unmute",
-          targetUser,
-          interaction.guild,
-          reason,
-          interaction.user
-        );
-        await interaction.reply({ embeds: [channelEmbed] });
-        await sendModLog("unmute", targetUser, interaction.guild, reason, interaction.user);
-      }
-    } catch (error) {
-      console.error(`Error running /${interaction.commandName}:`, error);
-      const message =
-        error.code === 50013
+  const earlyDM = action.dm === "before" && member ? await notify() : null;
+  try {
+    await action.run({ guild, user, member, reason, options });
+  } catch (error) {
+    // Don't leave someone with a notice of something that didn't happen.
+    if (!error.userMessage) await earlyDM?.delete().catch(() => {});
+    console.error(`Error running /mod ${name}:`, error);
+    await interaction.editReply(
+      error.userMessage ??
+        (error.code === RESTJSONErrorCodes.MissingPermissions
           ? "I don't have enough permissions to do that (check that my role is above the target user)."
-          : "An error occurred running the command.";
-      if (interaction.replied || interaction.deferred) {
-        await interaction.followUp({ content: message, flags: MessageFlags.Ephemeral });
-      } else {
-        await interaction.reply({ content: message, flags: MessageFlags.Ephemeral });
-      }
-    }
+          : "An error occurred running the command.")
+    );
+    return;
+  }
+  if (action.dm === "after") await notify();
+
+  await interaction.editReply({ embeds: [buildChannelModEmbed(name, user, guild, reason, interaction.user, extra)] });
+  await sendModLog(name, user, guild, reason, interaction.user, extra);
+}
+
+// Separate from the rest: a banned user can't be picked from the member
+// list, so this one takes an ID.
+async function runUnban(interaction) {
+  if (!(await requireModerationAccess(interaction, PermissionFlagsBits.BanMembers))) return;
+
+  const userId = interaction.options.getString("user_id", true).trim();
+  const reason = interaction.options.getString("reason") ?? NO_REASON;
+  if (!/^\d{17,20}$/.test(userId)) {
+    await interaction.reply({ content: "`user_id` must be the user's numeric ID.", flags: MessageFlags.Ephemeral });
+    return;
+  }
+
+  await interaction.deferReply();
+  let user;
+  try {
+    user = await interaction.client.users.fetch(userId);
+    await interaction.guild.members.unban(userId, reason);
+  } catch (error) {
+    console.error("Error running /mod unban:", error);
+    await interaction.editReply("Couldn't unban that user. Check that the ID is correct and that they're banned.");
+    return;
+  }
+
+  await notifyUserByDM("unban", user, interaction.guild, reason, interaction.user);
+  await interaction.editReply({
+    embeds: [buildChannelModEmbed("unban", user, interaction.guild, reason, interaction.user)],
   });
+  await sendModLog("unban", user, interaction.guild, reason, interaction.user);
+}
 
-  client.on("interactionCreate", async (interaction) => {
-    if (!interaction.isChatInputCommand()) return;
-    if (interaction.commandName !== "purge") return;
+async function runPurge(interaction) {
+  if (!(await requireModerationAccess(interaction, PermissionFlagsBits.ManageMessages))) return;
 
-    const hasAccess = await hasModerationAccess(interaction.member, PermissionFlagsBits.ManageMessages);
-    if (!hasAccess) {
-      await interaction.reply({
-        content: "You don't have permission to use this command.",
-        flags: MessageFlags.Ephemeral,
-      });
+  const amount = interaction.options.getInteger("amount", true);
+  const user = interaction.options.getUser("user");
+  await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+
+  try {
+    // bulkDelete takes at most 100 messages, so the user filter searches
+    // within the last 100 rather than the whole channel.
+    const recent = await interaction.channel.messages.fetch({ limit: 100 });
+    const toDelete = (user ? recent.filter((message) => message.author.id === user.id) : recent).first(amount);
+    if (!toDelete.length) {
+      await interaction.editReply("No matching messages found to delete.");
       return;
     }
 
-    const amount = interaction.options.getInteger("amount", true);
-    const targetUser = interaction.options.getUser("user");
+    // `true` skips messages older than 14 days, which Discord refuses to
+    // bulk-delete, instead of failing the whole batch.
+    const deleted = await interaction.channel.bulkDelete(toDelete, true);
+    await interaction.editReply(
+      `🧹 Deleted ${deleted.size} message${deleted.size === 1 ? "" : "s"}${user ? ` from ${user.tag}` : ""}.`
+    );
+  } catch (error) {
+    console.error("Error running /mod purge:", error);
+    await interaction.editReply("An error occurred deleting messages. Check my Manage Messages permission here.");
+  }
+}
 
-    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
-
-    try {
-      // Discord only lets bulkDelete touch the most recent 100 messages in
-      // one call, so a "from this user" filter searches within that recent
-      // window rather than the whole channel history.
-      const recentMessages = await interaction.channel.messages.fetch({ limit: 100 });
-      const candidates = targetUser
-        ? recentMessages.filter((message) => message.author.id === targetUser.id)
-        : recentMessages;
-      const toDelete = candidates.first(amount);
-
-      if (!toDelete.length) {
-        await interaction.editReply("No matching messages found to delete.");
-        return;
-      }
-
-      // The `true` second argument makes bulkDelete silently skip messages
-      // older than 14 days instead of throwing on the whole batch (Discord's
-      // API rejects bulk-deleting anything older than that).
-      const deleted = await interaction.channel.bulkDelete(toDelete, true);
-      await interaction.editReply(
-        `🧹 Deleted ${deleted.size} message${deleted.size === 1 ? "" : "s"}${
-          targetUser ? ` from ${targetUser.tag}` : ""
-        }.`
-      );
-    } catch (error) {
-      console.error("Error running /purge:", error);
-      await interaction.editReply("An error occurred deleting messages. Check my Manage Messages permission here.");
-    }
+async function setupModLogs(interaction) {
+  const logChannel = interaction.options.getChannel("log_channel", true);
+  await setModLogConfig(interaction.guild.id, { logChannelId: logChannel.id });
+  await interaction.reply({
+    content: `✅ Moderation logs (ban/kick/softban/mute/unmute/unban/warn) will now be sent to <#${logChannel.id}>.`,
+    flags: MessageFlags.Ephemeral,
   });
+}
+
+async function setupAccess(interaction) {
+  const { options } = interaction;
+  const update = {};
+  for (const [key, option] of [
+    ["moderationRoleIds", "moderation_roles"],
+    ["saveCodeRoleIds", "save_code_roles"],
+    ["codeRoleIds", "code_roles"],
+  ]) {
+    const roleIds = parseRoleMentions(options.getString(option));
+    if (options.getBoolean(`clear_${option}`)) update[key] = [];
+    else if (roleIds.length) update[key] = roleIds;
+  }
+
+  const config = await setAccessConfig(interaction.guild.id, update);
+  const listOr = (ids, fallback) => (ids?.length ? ids.map((id) => `<@&${id}>`).join(", ") : fallback);
+  await interaction.reply({
+    content: [
+      "✅ Access configuration updated.",
+      `**/mod roles:** ${listOr(config.moderationRoleIds, "none (Discord permissions only)")}`,
+      `**/code save and /code delete roles:** ${listOr(config.saveCodeRoleIds, "none (Mods/Admins only)")}`,
+      `**/code get roles:** ${listOr(config.codeRoleIds, 'none configured (defaults to the "Scripter" role name)')}`,
+    ].join("\n"),
+    flags: MessageFlags.Ephemeral,
+  });
+}
+
+export function registerModerationHandlers() {
+  ensureSession();
+  for (const name of Object.keys(ACTIONS)) onCommand(`mod ${name}`, (interaction) => runAction(interaction, name));
+  onCommand("mod unban", runUnban);
+  onCommand("mod purge", runPurge);
+  onCommand("setup modlogs", setupModLogs);
+  onCommand("setup access", setupAccess);
 }

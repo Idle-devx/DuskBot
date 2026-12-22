@@ -6,6 +6,8 @@ import { ChannelType, EmbedBuilder, Events, MessageFlags } from "discord.js";
 import { join } from "node:path";
 import { DATA_DIR } from "../lib/constants.js";
 import { getGuildValue, setGuildValue, updateJSON, readJSON } from "../lib/jsonStore.js";
+import { fetchOrNull, isGone } from "../lib/discord.js";
+import { onCommand } from "../lib/router.js";
 
 const CONFIG_PATH = join(DATA_DIR, "voicecreate-config.json");
 const STATE_PATH = join(DATA_DIR, "voicecreate-state.json");
@@ -55,8 +57,13 @@ async function untrackChannel(channelId) {
 }
 
 async function deleteTrackedChannel(channel) {
+  try {
+    await channel.delete();
+  } catch (error) {
+    // Stays tracked, so the sweep at the next start tries again.
+    if (!isGone(error)) throw error;
+  }
   await untrackChannel(channel.id);
-  await channel.delete().catch(() => {});
 }
 
 async function sendLog(config, guild, description) {
@@ -81,7 +88,7 @@ async function handleJoinTrigger(newState) {
 
   const parent = config.categoryId ?? newState.channel.parentId ?? null;
   const channelName = (config.nameTemplate || DEFAULT_NAME_TEMPLATE)
-    .replace("{user}", newState.member.displayName)
+    .replace("{user}", () => newState.member.displayName)
     .slice(0, 100);
 
   let newChannel;
@@ -117,7 +124,7 @@ async function handleLeaveCleanup(oldState, newState) {
   if (!oldState.channelId || oldState.channelId === newState.channelId) return;
   if (!trackedChannelIds.has(oldState.channelId)) return;
 
-  const channel = oldState.channel ?? (await oldState.guild.channels.fetch(oldState.channelId).catch(() => null));
+  const channel = oldState.channel ?? (await fetchOrNull(oldState.guild.channels.fetch(oldState.channelId)));
   if (!channel) {
     await untrackChannel(oldState.channelId);
     return;
@@ -136,7 +143,7 @@ async function handleLeaveCleanup(oldState, newState) {
 async function sweepTrackedChannels(client) {
   for (const channelId of [...trackedChannelIds]) {
     try {
-      const channel = await client.channels.fetch(channelId).catch(() => null);
+      const channel = await fetchOrNull(client.channels.fetch(channelId));
       if (!channel) {
         await untrackChannel(channelId);
         continue;
@@ -165,10 +172,7 @@ export function registerVoiceCreateHandlers(client) {
     }
   });
 
-  client.on("interactionCreate", async (interaction) => {
-    if (!interaction.isChatInputCommand()) return;
-    if (interaction.commandName !== "voicecreate-setup") return;
-
+  onCommand("setup voice", async (interaction) => {
     const disable = interaction.options.getBoolean("disable") ?? false;
 
     await interaction.deferReply({ flags: MessageFlags.Ephemeral });

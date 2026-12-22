@@ -1,10 +1,10 @@
-// Warning system: /warn, /warnings, /clearwarnings.
+// Warning system: /mod warn, /mod warnings, /mod clearwarnings.
 //
 // A warning doesn't take any Discord-level action on its own (no timeout,
 // no kick) — it's just a paper trail staff can point to before escalating
-// to /mute or /kick. Access follows the same rule as the rest of moderation
+// to /mod mute or /mod kick. Access follows the same rule as the rest of moderation
 // (see hasModerationAccess in src/lib/accessConfig.js): Administrator,
-// Moderate Members, or a configured moderation_role from /access-setup.
+// Moderate Members, or a configured moderation_role from /setup access.
 //
 // Registered separately from moderation.js (its own file, its own
 // data/warnings.json) rather than folded into it, following this bot's
@@ -15,7 +15,8 @@ import { EmbedBuilder, PermissionFlagsBits, MessageFlags } from "discord.js";
 import { join } from "node:path";
 import { DATA_DIR } from "../lib/constants.js";
 import { updateJSON, readJSON } from "../lib/jsonStore.js";
-import { hasModerationAccess } from "../lib/accessConfig.js";
+import { requireModerationAccess } from "../lib/accessConfig.js";
+import { onCommand } from "../lib/router.js";
 import { notifyUserByDM, buildChannelModEmbed } from "../lib/embeds.js";
 import { sendModLog } from "../lib/modLog.js";
 
@@ -46,49 +47,31 @@ async function clearWarnings(guildId, userId) {
   });
 }
 
-// Shared by all three commands below: replies with a denial and returns
-// false if the invoking member lacks moderation access, otherwise returns
-// true without touching the interaction.
-async function requireModerationAccess(interaction) {
-  const allowed = await hasModerationAccess(interaction.member, PermissionFlagsBits.ModerateMembers);
-  if (!allowed) {
-    await interaction.reply({ content: "You don't have permission to use this command.", flags: MessageFlags.Ephemeral });
-  }
-  return allowed;
-}
+const canWarn = (interaction) => requireModerationAccess(interaction, PermissionFlagsBits.ModerateMembers);
 
-export function registerWarningHandlers(client) {
-  client.on("interactionCreate", async (interaction) => {
-    if (!interaction.isChatInputCommand()) return;
-    if (interaction.commandName !== "warn") return;
-    if (!(await requireModerationAccess(interaction))) return;
+export function registerWarningHandlers() {
+  onCommand("mod warn", async (interaction) => {
+    if (!(await canWarn(interaction))) return;
 
     const targetUser = interaction.options.getUser("user", true);
     const reason = interaction.options.getString("reason") ?? "No reason specified";
+    await interaction.deferReply();
 
-    try {
-      const count = await addWarning(interaction.guild.id, targetUser.id, {
-        reason,
-        moderatorId: interaction.user.id,
-        timestamp: Date.now(),
-      });
+    const count = await addWarning(interaction.guild.id, targetUser.id, {
+      reason,
+      moderatorId: interaction.user.id,
+      timestamp: Date.now(),
+    });
 
-      await notifyUserByDM("warn", targetUser, interaction.guild, reason, interaction.user, { count });
-      const channelEmbed = buildChannelModEmbed("warn", targetUser, interaction.guild, reason, interaction.user, {
-        count,
-      });
-      await interaction.reply({ embeds: [channelEmbed] });
-      await sendModLog("warn", targetUser, interaction.guild, reason, interaction.user, { count });
-    } catch (error) {
-      console.error("Error running /warn:", error);
-      await interaction.reply({ content: "An error occurred saving the warning.", flags: MessageFlags.Ephemeral });
-    }
+    await notifyUserByDM("warn", targetUser, interaction.guild, reason, interaction.user, { count });
+    await interaction.editReply({
+      embeds: [buildChannelModEmbed("warn", targetUser, interaction.guild, reason, interaction.user, { count })],
+    });
+    await sendModLog("warn", targetUser, interaction.guild, reason, interaction.user, { count });
   });
 
-  client.on("interactionCreate", async (interaction) => {
-    if (!interaction.isChatInputCommand()) return;
-    if (interaction.commandName !== "warnings") return;
-    if (!(await requireModerationAccess(interaction))) return;
+  onCommand("mod warnings", async (interaction) => {
+    if (!(await canWarn(interaction))) return;
 
     const targetUser = interaction.options.getUser("user", true);
     await interaction.deferReply({ flags: MessageFlags.Ephemeral });
@@ -108,6 +91,7 @@ export function registerWarningHandlers(client) {
             (warning, index) =>
               `**#${index + 1}** — ${warning.reason}\n<t:${Math.floor(warning.timestamp / 1000)}:R> by <@${warning.moderatorId}>`
           )
+          .reverse() // newest first, so a long list drops the oldest
           .join("\n\n")
           .slice(0, 4096)
       )
@@ -116,10 +100,8 @@ export function registerWarningHandlers(client) {
     await interaction.editReply({ embeds: [embed] });
   });
 
-  client.on("interactionCreate", async (interaction) => {
-    if (!interaction.isChatInputCommand()) return;
-    if (interaction.commandName !== "clearwarnings") return;
-    if (!(await requireModerationAccess(interaction))) return;
+  onCommand("mod clearwarnings", async (interaction) => {
+    if (!(await canWarn(interaction))) return;
 
     const targetUser = interaction.options.getUser("user", true);
     await interaction.deferReply({ flags: MessageFlags.Ephemeral });

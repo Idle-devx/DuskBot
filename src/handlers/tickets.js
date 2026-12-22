@@ -15,11 +15,12 @@ import {
   Events,
   MessageFlags,
 } from "discord.js";
-import { writeFile, mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DATA_DIR } from "../lib/constants.js";
-import { getGuildValue, setGuildValue, updateJSON } from "../lib/jsonStore.js";
+import { getGuildValue, setGuildValue, readJSON, updateJSON } from "../lib/jsonStore.js";
+import { parseRoleMentions } from "../lib/accessConfig.js";
+import { fetchOrNull, isGone } from "../lib/discord.js";
+import { onCommand, onComponent } from "../lib/router.js";
 import { ensureSession } from "../lib/session.js";
 
 const CONFIG_PATH = join(DATA_DIR, "tickets-config.json");
@@ -28,7 +29,7 @@ const STATE_PATH = join(DATA_DIR, "tickets-state.json");
 // How often the background checker runs (milliseconds).
 const CHECK_INTERVAL_MS = 5 * 60 * 1000; // every 5 minutes
 
-// Defaults if a server hasn't customized them via /ticket-setup.
+// Defaults if a server hasn't customized them via /setup tickets.
 const DEFAULT_ALERT_HOURS = 3;
 const DEFAULT_INACTIVITY_HOURS = 24;
 
@@ -52,7 +53,7 @@ async function setGuildConfig(guildId, partial) {
 // --- Per-ticket state (open tickets being tracked for alerts/auto-close) ---
 
 async function getState() {
-  return updateJSON(STATE_PATH, (data) => structuredClone(data));
+  return readJSON(STATE_PATH);
 }
 
 async function setTicketState(channelId, partial) {
@@ -86,13 +87,9 @@ async function loadOpenTicketChannelIds() {
 // transcript twice.
 const closingChannels = new Set();
 
-// Extracts every role ID mentioned in a string like "@Staff @Helper" (as
-// Discord sends it: "<@&123> <@&456>"). Returns an array, possibly empty.
-function parseRoleMentions(text) {
-  if (!text) return [];
-  const matches = [...text.matchAll(/<@&(\d+)>/g)];
-  return [...new Set(matches.map((m) => m[1]))];
-}
+// People whose ticket is being created, so choosing a category twice quickly
+// doesn't open two.
+const openingTickets = new Set();
 
 // Shared permission check for closing a ticket, used by both the button
 // and the /close command.
@@ -214,32 +211,31 @@ async function closeTicketChannel(channel, closedByText) {
   try {
     try {
       const guildConfig = await getGuildConfig(channel.guild.id);
-      const transcriptText = await buildTranscript(channel);
-      const tempDir = await mkdtemp(join(tmpdir(), "ticket-"));
-      const transcriptPath = join(tempDir, `${channel.name}.txt`);
-      await writeFile(transcriptPath, transcriptText, "utf-8");
-
-      if (guildConfig?.logChannelId) {
-        const logChannel = await channel.guild.channels.fetch(guildConfig.logChannelId).catch(() => null);
-        if (logChannel) {
-          const logEmbed = new EmbedBuilder()
-            .setColor(0xed4245)
-            .setTitle("🔒 Ticket closed")
-            .addFields(
-              { name: "Channel", value: `#${channel.name}`, inline: true },
-              { name: "Closed by", value: closedByText, inline: true }
-            )
-            .setTimestamp();
-          await logChannel.send({
-            embeds: [logEmbed],
-            files: [{ attachment: transcriptPath, name: `${channel.name}.txt` }],
-          });
-        }
+      const logChannel = guildConfig?.logChannelId
+        ? await fetchOrNull(channel.guild.channels.fetch(guildConfig.logChannelId))
+        : null;
+      if (logChannel) {
+        const logEmbed = new EmbedBuilder()
+          .setColor(0xed4245)
+          .setTitle("🔒 Ticket closed")
+          .addFields(
+            { name: "Channel", value: `#${channel.name}`, inline: true },
+            { name: "Closed by", value: closedByText, inline: true }
+          )
+          .setTimestamp();
+        const transcript = Buffer.from(await buildTranscript(channel), "utf-8");
+        await logChannel.send({
+          embeds: [logEmbed],
+          files: [{ attachment: transcript, name: `${channel.name}.txt` }],
+        });
       }
-
-      await rm(tempDir, { recursive: true, force: true }).catch(() => {});
     } catch (error) {
-      console.error("Error generating transcript:", error);
+      // Deleting the channel now would lose the conversation for good.
+      console.error("Error saving the ticket transcript:", error);
+      await channel.send(
+        "⚠️ I couldn't save this ticket's transcript, so I left the channel open. Check my permissions in the log channel and close it again."
+      );
+      return;
     }
 
     await new Promise((resolve) => setTimeout(resolve, 5000));
@@ -247,7 +243,11 @@ async function closeTicketChannel(channel, closedByText) {
     try {
       await channel.delete();
     } catch (error) {
-      console.error("Error deleting ticket channel:", error);
+      if (!isGone(error)) {
+        // Still tracked, so it can be closed again.
+        console.error("Error deleting ticket channel:", error);
+        return;
+      }
     }
 
     await removeTicketState(channel.id);
@@ -261,12 +261,15 @@ async function closeTicketChannel(channel, closedByText) {
 // alert or auto-closes it once the configured thresholds are reached.
 function startBackgroundChecker(client) {
   setInterval(async () => {
-    const state = await getState();
+    const state = await getState().catch((error) => {
+      console.error("Error reading ticket state:", error);
+      return {};
+    });
     const now = Date.now();
 
     for (const [channelId, ticket] of Object.entries(state)) {
       try {
-        const channel = await client.channels.fetch(channelId).catch(() => null);
+        const channel = await fetchOrNull(client.channels.fetch(channelId));
         if (!channel) {
           // Channel no longer exists (deleted manually) — stop tracking it.
           await removeTicketState(channelId);
@@ -317,238 +320,200 @@ export function registerTicketHandlers(client) {
   client.on("messageCreate", async (message) => {
     if (!message.guild) return;
     if (!openTicketChannelIds.has(message.channel.id)) return;
-    await setTicketState(message.channel.id, { lastActivityAt: Date.now() });
+    await setTicketState(message.channel.id, { lastActivityAt: Date.now() }).catch((error) =>
+      console.error("Error saving ticket activity:", error)
+    );
   });
 
-  client.on("interactionCreate", async (interaction) => {
-    // --- Admin command: set up (or update) the ticket panel ---
-    if (interaction.isChatInputCommand() && interaction.commandName === "ticket-setup") {
-      const panelChannel = interaction.options.getChannel("panel_channel", true);
-      const category = interaction.options.getChannel("category");
-      const logChannel = interaction.options.getChannel("log_channel");
-      const supportRoleIds = parseRoleMentions(interaction.options.getString("support_roles"));
-      const alertHours = interaction.options.getInteger("alert_hours");
-      const inactivityHours = interaction.options.getInteger("inactivity_hours");
+  // --- Admin command: set up (or update) the ticket panel ---
+  onCommand("setup tickets", async (interaction) => {
+    const panelChannel = interaction.options.getChannel("panel_channel", true);
+    const category = interaction.options.getChannel("category");
+    const logChannel = interaction.options.getChannel("log_channel");
+    const supportRoleIds = parseRoleMentions(interaction.options.getString("support_roles"));
+    const alertHours = interaction.options.getInteger("alert_hours");
+    const inactivityHours = interaction.options.getInteger("inactivity_hours");
 
-      await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
 
-      try {
-        await panelChannel.send({
-          embeds: [buildPanelEmbed()],
-          components: [buildPanelButton()],
-        });
+    try {
+      await panelChannel.send({
+        embeds: [buildPanelEmbed()],
+        components: [buildPanelButton()],
+      });
 
-        await setGuildConfig(interaction.guild.id, {
-          categoryId: category?.id ?? null,
-          logChannelId: logChannel?.id ?? null,
-          supportRoleIds,
-          alertHours: alertHours ?? DEFAULT_ALERT_HOURS,
-          inactivityHours: inactivityHours ?? DEFAULT_INACTIVITY_HOURS,
-        });
+      await setGuildConfig(interaction.guild.id, {
+        categoryId: category?.id ?? null,
+        logChannelId: logChannel?.id ?? null,
+        supportRoleIds,
+        alertHours: alertHours ?? DEFAULT_ALERT_HOURS,
+        inactivityHours: inactivityHours ?? DEFAULT_INACTIVITY_HOURS,
+      });
 
-        await interaction.editReply(
-          `✅ Ticket panel posted in <#${panelChannel.id}>.` +
-            (category ? ` New tickets will be created under **${category.name}**.` : "") +
-            (logChannel ? ` Logs will go to <#${logChannel.id}>.` : " No log channel set.") +
-            (supportRoleIds.length
-              ? ` Staff roles: ${supportRoleIds.map((id) => `<@&${id}>`).join(", ")}.`
-              : " No staff roles set (only Admins/Manage Channels can manage tickets).") +
-            ` Inactivity alert after **${alertHours ?? DEFAULT_ALERT_HOURS}h**, auto-close after **${
-              inactivityHours ?? DEFAULT_INACTIVITY_HOURS
-            }h** of no activity.`
-        );
-      } catch (error) {
-        console.error("Error setting up ticket panel:", error);
-        await interaction.editReply(
-          "An error occurred setting up the ticket panel. Check my permissions in that channel."
-        );
-      }
-      return;
+      await interaction.editReply(
+        `✅ Ticket panel posted in <#${panelChannel.id}>.` +
+          (category ? ` New tickets will be created under **${category.name}**.` : "") +
+          (logChannel ? ` Logs will go to <#${logChannel.id}>.` : " No log channel set.") +
+          (supportRoleIds.length
+            ? ` Staff roles: ${supportRoleIds.map((id) => `<@&${id}>`).join(", ")}.`
+            : " No staff roles set (only Admins/Manage Channels can manage tickets).") +
+          ` Inactivity alert after **${alertHours ?? DEFAULT_ALERT_HOURS}h**, auto-close after **${
+            inactivityHours ?? DEFAULT_INACTIVITY_HOURS
+          }h** of no activity.`
+      );
+    } catch (error) {
+      console.error("Error setting up ticket panel:", error);
+      await interaction.editReply(
+        "An error occurred setting up the ticket panel. Check my permissions in that channel."
+      );
     }
+  });
 
-    // --- Button: open panel clicked -> show category dropdown ---
-    if (interaction.isButton() && interaction.customId === "ticket_open_panel") {
-      await interaction.reply({
-        content: "Choose a category for your ticket:",
-        components: [buildCategorySelect()],
+  // --- Button: open panel clicked -> show category dropdown ---
+  onComponent("ticket_open_panel", async (interaction) => {
+    await interaction.reply({
+      content: "Choose a category for your ticket:",
+      components: [buildCategorySelect()],
+      flags: MessageFlags.Ephemeral,
+    });
+  });
+
+  // --- Select menu: category chosen -> create the ticket channel ---
+  onComponent("ticket_category_select", async (interaction) => {
+    const categoryValue = interaction.values[0];
+    const categoryInfo = TICKET_CATEGORIES.find((c) => c.value === categoryValue);
+    const guildConfig = await getGuildConfig(interaction.guild.id);
+    const supportRoleIds = (guildConfig?.supportRoleIds ?? []).filter((id) => interaction.guild.roles.cache.has(id));
+    const openingKey = `${interaction.guild.id}:${interaction.user.id}`;
+
+    await interaction.deferUpdate();
+    if (openingTickets.has(openingKey)) return;
+
+    // Prevent duplicate open tickets from the same user.
+    const existing = interaction.guild.channels.cache.find(
+      (ch) => ch.type === ChannelType.GuildText && ch.topic && ch.topic.includes(`opener:${interaction.user.id}`)
+    );
+    if (existing) {
+      await interaction.followUp({
+        content: `You already have an open ticket: <#${existing.id}>`,
         flags: MessageFlags.Ephemeral,
       });
       return;
     }
 
-    // --- Select menu: category chosen -> create the ticket channel ---
-    if (interaction.isStringSelectMenu() && interaction.customId === "ticket_category_select") {
-      const categoryValue = interaction.values[0];
-      const categoryInfo = TICKET_CATEGORIES.find((c) => c.value === categoryValue);
-      const guildConfig = await getGuildConfig(interaction.guild.id);
+    openingTickets.add(openingKey);
+    try {
+      const overwrites = [
+        { id: interaction.guild.roles.everyone.id, deny: [PermissionFlagsBits.ViewChannel] },
+        {
+          // Hiding the channel from everyone hides it from the bot too.
+          id: interaction.client.user.id,
+          allow: [
+            PermissionFlagsBits.ViewChannel,
+            PermissionFlagsBits.SendMessages,
+            PermissionFlagsBits.ReadMessageHistory,
+            PermissionFlagsBits.AttachFiles,
+          ],
+        },
+        {
+          id: interaction.user.id,
+          allow: [
+            PermissionFlagsBits.ViewChannel,
+            PermissionFlagsBits.SendMessages,
+            PermissionFlagsBits.ReadMessageHistory,
+            PermissionFlagsBits.AttachFiles,
+          ],
+        },
+      ];
 
-      await interaction.deferUpdate();
-
-      // Prevent duplicate open tickets from the same user.
-      const existing = interaction.guild.channels.cache.find(
-        (ch) =>
-          ch.type === ChannelType.GuildText &&
-          ch.topic &&
-          ch.topic.includes(`opener:${interaction.user.id}`)
-      );
-      if (existing) {
-        await interaction.followUp({
-          content: `You already have an open ticket: <#${existing.id}>`,
-          flags: MessageFlags.Ephemeral,
+      for (const roleId of supportRoleIds) {
+        overwrites.push({
+          id: roleId,
+          allow: [
+            PermissionFlagsBits.ViewChannel,
+            PermissionFlagsBits.SendMessages,
+            PermissionFlagsBits.ReadMessageHistory,
+            PermissionFlagsBits.AttachFiles,
+            PermissionFlagsBits.ManageMessages,
+          ],
         });
-        return;
       }
 
-      try {
-        const overwrites = [
-          { id: interaction.guild.roles.everyone.id, deny: [PermissionFlagsBits.ViewChannel] },
-          {
-            id: interaction.user.id,
-            allow: [
-              PermissionFlagsBits.ViewChannel,
-              PermissionFlagsBits.SendMessages,
-              PermissionFlagsBits.ReadMessageHistory,
-              PermissionFlagsBits.AttachFiles,
-            ],
-          },
-        ];
+      const channelName = `ticket-${sanitizeChannelName(interaction.user.username)}`;
 
-        if (guildConfig?.supportRoleIds?.length) {
-          for (const roleId of guildConfig.supportRoleIds) {
-            overwrites.push({
-              id: roleId,
-              allow: [
-                PermissionFlagsBits.ViewChannel,
-                PermissionFlagsBits.SendMessages,
-                PermissionFlagsBits.ReadMessageHistory,
-                PermissionFlagsBits.AttachFiles,
-                PermissionFlagsBits.ManageMessages,
-              ],
-            });
-          }
+      const ticketChannel = await interaction.guild.channels.create({
+        name: channelName,
+        type: ChannelType.GuildText,
+        parent: guildConfig?.categoryId ?? undefined,
+        topic: `opener:${interaction.user.id} | category:${categoryValue}`,
+        permissionOverwrites: overwrites,
+      });
+
+      const supportMentions = supportRoleIds.map((id) => `<@&${id}>`).join(" ");
+      await ticketChannel.send({
+        content: supportMentions ? `<@${interaction.user.id}> ${supportMentions}` : `<@${interaction.user.id}>`,
+        embeds: [buildTicketWelcomeEmbed(interaction.user, categoryInfo?.label ?? categoryValue)],
+        components: [buildCloseButton()],
+        allowedMentions: { users: [interaction.user.id], roles: supportRoleIds },
+      });
+
+      const now = Date.now();
+      await setTicketState(ticketChannel.id, {
+        guildId: interaction.guild.id,
+        openerId: interaction.user.id,
+        openedAt: now,
+        lastActivityAt: now,
+        alertSent: false,
+      });
+      openTicketChannelIds.add(ticketChannel.id);
+
+      await interaction.followUp({
+        content: `✅ Your ticket was created: <#${ticketChannel.id}>`,
+        flags: MessageFlags.Ephemeral,
+      });
+
+      if (guildConfig?.logChannelId) {
+        const logChannel = await interaction.guild.channels.fetch(guildConfig.logChannelId).catch(() => null);
+        if (logChannel) {
+          const logEmbed = new EmbedBuilder()
+            .setColor(0x57f287)
+            .setTitle("🎫 Ticket opened")
+            .addFields(
+              { name: "User", value: `<@${interaction.user.id}>`, inline: true },
+              { name: "Category", value: categoryInfo?.label ?? categoryValue, inline: true },
+              { name: "Channel", value: `<#${ticketChannel.id}>`, inline: true }
+            )
+            .setTimestamp();
+          await logChannel.send({ embeds: [logEmbed] });
         }
-
-        const channelName = `ticket-${sanitizeChannelName(interaction.user.username)}`;
-
-        const ticketChannel = await interaction.guild.channels.create({
-          name: channelName,
-          type: ChannelType.GuildText,
-          parent: guildConfig?.categoryId ?? undefined,
-          topic: `opener:${interaction.user.id} | category:${categoryValue}`,
-          permissionOverwrites: overwrites,
-        });
-
-        const supportMentions = (guildConfig?.supportRoleIds ?? []).map((id) => `<@&${id}>`).join(" ");
-        await ticketChannel.send({
-          content: supportMentions
-            ? `<@${interaction.user.id}> ${supportMentions}`
-            : `<@${interaction.user.id}>`,
-          embeds: [buildTicketWelcomeEmbed(interaction.user, categoryInfo?.label ?? categoryValue)],
-          components: [buildCloseButton()],
-        });
-
-        const now = Date.now();
-        await setTicketState(ticketChannel.id, {
-          guildId: interaction.guild.id,
-          openerId: interaction.user.id,
-          openedAt: now,
-          lastActivityAt: now,
-          alertSent: false,
-        });
-        openTicketChannelIds.add(ticketChannel.id);
-
-        await interaction.followUp({
-          content: `✅ Your ticket was created: <#${ticketChannel.id}>`,
-          flags: MessageFlags.Ephemeral,
-        });
-
-        if (guildConfig?.logChannelId) {
-          const logChannel = await interaction.guild.channels
-            .fetch(guildConfig.logChannelId)
-            .catch(() => null);
-          if (logChannel) {
-            const logEmbed = new EmbedBuilder()
-              .setColor(0x57f287)
-              .setTitle("🎫 Ticket opened")
-              .addFields(
-                { name: "User", value: `<@${interaction.user.id}>`, inline: true },
-                { name: "Category", value: categoryInfo?.label ?? categoryValue, inline: true },
-                { name: "Channel", value: `<#${ticketChannel.id}>`, inline: true }
-              )
-              .setTimestamp();
-            await logChannel.send({ embeds: [logEmbed] });
-          }
-        }
-      } catch (error) {
-        console.error("Error creating ticket channel:", error);
-        await interaction.followUp({
-          content: "An error occurred creating your ticket. Check that I have permission to create channels here.",
-          flags: MessageFlags.Ephemeral,
-        });
       }
-      return;
-    }
-
-    // --- Button: close ticket ---
-    if (interaction.isButton() && interaction.customId === "ticket_close") {
-      const channel = interaction.channel;
-      const topic = channel.topic ?? "";
-      const openerMatch = topic.match(/opener:(\d+)/);
-      const openerId = openerMatch?.[1];
-      const guildConfig = await getGuildConfig(interaction.guild.id);
-
-      if (!canCloseTicket(interaction.member, openerId, guildConfig)) {
-        await interaction.reply({
-          content: "You don't have permission to close this ticket.",
-          flags: MessageFlags.Ephemeral,
-        });
-        return;
-      }
-
-      if (closingChannels.has(channel.id)) {
-        await interaction.reply({ content: "This ticket is already being closed.", flags: MessageFlags.Ephemeral });
-        return;
-      }
-
-      await interaction.reply("🔒 Closing this ticket in 5 seconds, generating transcript...");
-      await closeTicketChannel(channel, `<@${interaction.user.id}>`);
-      return;
-    }
-
-    // --- Command: /close (same effect as the button, usable from anywhere
-    // in the ticket channel without scrolling to find the button) ---
-    if (interaction.isChatInputCommand() && interaction.commandName === "close") {
-      const channel = interaction.channel;
-      const topic = channel.topic ?? "";
-      const openerMatch = topic.match(/opener:(\d+)/);
-
-      if (!openerMatch) {
-        await interaction.reply({
-          content: "This command can only be used inside a ticket channel.",
-          flags: MessageFlags.Ephemeral,
-        });
-        return;
-      }
-
-      const openerId = openerMatch[1];
-      const guildConfig = await getGuildConfig(interaction.guild.id);
-
-      if (!canCloseTicket(interaction.member, openerId, guildConfig)) {
-        await interaction.reply({
-          content: "You don't have permission to close this ticket.",
-          flags: MessageFlags.Ephemeral,
-        });
-        return;
-      }
-
-      if (closingChannels.has(channel.id)) {
-        await interaction.reply({ content: "This ticket is already being closed.", flags: MessageFlags.Ephemeral });
-        return;
-      }
-
-      await interaction.reply("🔒 Closing this ticket in 5 seconds, generating transcript...");
-      await closeTicketChannel(channel, `<@${interaction.user.id}>`);
-      return;
+    } catch (error) {
+      console.error("Error creating ticket channel:", error);
+      await interaction.followUp({
+        content: "An error occurred creating your ticket. Check that I have permission to create channels here.",
+        flags: MessageFlags.Ephemeral,
+      });
+    } finally {
+      openingTickets.delete(openingKey);
     }
   });
+
+  // --- "Close Ticket" button and /close, which do the same ---
+  async function handleClose(interaction) {
+    const channel = interaction.channel;
+    const openerId = channel.topic?.match(/opener:(\d+)/)?.[1];
+    const refuse = (content) => interaction.reply({ content, flags: MessageFlags.Ephemeral });
+
+    if (!openerId) return refuse("This can only be used inside a ticket channel.");
+    const guildConfig = await getGuildConfig(interaction.guild.id);
+    if (!canCloseTicket(interaction.member, openerId, guildConfig)) {
+      return refuse("You don't have permission to close this ticket.");
+    }
+    if (closingChannels.has(channel.id)) return refuse("This ticket is already being closed.");
+
+    await interaction.reply("🔒 Closing this ticket in 5 seconds, generating transcript...");
+    await closeTicketChannel(channel, `<@${interaction.user.id}>`);
+  }
+  onComponent("ticket_close", handleClose);
+  onCommand("close", handleClose);
 }
