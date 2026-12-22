@@ -6,7 +6,7 @@
 // Needs NEXUS_API_KEY in .env (a personal API key from
 // https://www.nexusmods.com/users/myaccount?tab=api+access). Without it the
 // commands explain what is missing and the background check stays off.
-import { ChannelType, EmbedBuilder, Events, MessageFlags } from "discord.js";
+import { ChannelType, EmbedBuilder, Events, MessageFlags, PermissionFlagsBits } from "discord.js";
 import { join } from "node:path";
 import { DATA_DIR } from "../lib/constants.js";
 import { getGuildValue, setGuildValue, updateJSON, readJSON } from "../lib/jsonStore.js";
@@ -15,14 +15,16 @@ import { onCommand } from "../lib/router.js";
 const CONFIG_PATH = join(DATA_DIR, "modupdates-config.json");
 
 const API_BASE = "https://api.nexusmods.com/v1";
+const GRAPHQL_URL = "https://api.nexusmods.com/v2/graphql";
 
-// A personal Nexus key allows 2,500 requests a day and then 100 an hour.
-// One request per watched mod per check keeps a dozen mods far below that.
+// A personal Nexus key allows 20,000 requests a day (2,000 an hour). Each
+// check asks twice per watched mod (the page and its file list), so even
+// the 25-mod limit stays far below that: 25 × 2 × 6 an hour = 300 an hour.
 const CHECK_EVERY_MS = 10 * 60 * 1000;
 const FIRST_CHECK_AFTER_MS = 30 * 1000;
 const MAX_MODS_PER_GUILD = 25;
 
-const SUBCOMMANDS = ["setup", "add", "remove", "list", "check"];
+const SUBCOMMANDS = ["setup", "add", "remove", "list", "check", "releases"];
 
 // Accepts the address as copied from the browser, with or without a tab or
 // query on the end:
@@ -94,13 +96,85 @@ async function nexusGet(path, apiKey) {
   return response.json();
 }
 
-// The two calls the feature makes, in one place so the checker below can be
+// The v1 API has no "mods by this author" call; the v2 GraphQL API does.
+async function nexusGraphQL(query, variables, apiKey) {
+  const response = await fetch(GRAPHQL_URL, {
+    method: "POST",
+    headers: { apikey: apiKey, accept: "application/json", "content-type": "application/json" },
+    body: JSON.stringify({ query, variables }),
+    signal: AbortSignal.timeout(20_000),
+  });
+  if (!response.ok) throw new NexusError(response.status, `Nexus answered ${response.status}`);
+  const body = await response.json();
+  if (body?.errors?.length) throw new NexusError(0, body.errors[0]?.message ?? "Nexus could not answer the query");
+  return body.data;
+}
+
+const AUTHOR_MODS_QUERY = `query AuthorMods($filter: ModsFilter, $count: Int) {
+  mods(filter: $filter, count: $count) {
+    nodes { modId name version status summary pictureUrl game { domainName name } }
+  }
+}`;
+
+// Every mod the given Nexus user has uploaded and made public, in the same
+// { domain, id, key } shape the rest of this file uses.
+export function toPublishedMods(data) {
+  return (data?.mods?.nodes ?? [])
+    .filter((node) => node?.status === "published" && node.game?.domainName && Number.isFinite(Number(node.modId)))
+    .map((node) => {
+      const domain = String(node.game.domainName).toLowerCase();
+      const id = Number(node.modId);
+      return {
+        domain,
+        id,
+        key: `${domain}/${id}`,
+        name: node.name ?? `${domain} #${id}`,
+        version: String(node.version ?? "").trim() || null,
+        summary: node.summary ?? "",
+        pictureUrl: node.pictureUrl ?? null,
+        gameName: node.game.name ?? domain,
+      };
+    });
+}
+
+// The calls the feature makes, in one place so the checker below can be
 // run against stand-ins without touching the network.
 export function createNexusClient(apiKey) {
   return {
+    // who owns the API key: their brand new mods are the ones announced
+    getMe: () => nexusGet("/users/validate.json", apiKey),
+    getAuthorMods: async (userId) =>
+      toPublishedMods(
+        await nexusGraphQL(
+          AUTHOR_MODS_QUERY,
+          { filter: { uploaderId: [{ value: String(userId), op: "EQUALS" }] }, count: 100 },
+          apiKey
+        )
+      ),
     getMod: (mod) => nexusGet(`/games/${mod.domain}/mods/${mod.id}.json`, apiKey),
     getChangelogs: (mod) => nexusGet(`/games/${mod.domain}/mods/${mod.id}/changelogs.json`, apiKey),
+    getFiles: (mod) => nexusGet(`/games/${mod.domain}/mods/${mod.id}/files.json?category=main`, apiKey),
   };
+}
+
+// The version a mod is really at. The "Version" box on the mod page is only
+// changed when the author edits the page, so it can lag behind: uploading a
+// new main file without touching the page leaves it on the old number. The
+// newest main file is what people actually download, so that wins; the page
+// version is only used when the mod has no main file with a version.
+export function latestVersion(info, files) {
+  const main = (files?.files ?? [])
+    .filter((file) => String(file?.category_name ?? "").toUpperCase() === "MAIN")
+    .filter((file) => String(file?.version ?? "").trim())
+    .sort((a, b) => (b.uploaded_timestamp ?? 0) - (a.uploaded_timestamp ?? 0));
+  if (main.length) return String(main[0].version).trim();
+  return String(info?.version ?? "").trim();
+}
+
+// Page and file list together, so both calls fail or succeed as one.
+async function lookUp(nexus, mod) {
+  const [info, files] = await Promise.all([nexus.getMod(mod), nexus.getFiles(mod)]);
+  return { info, version: latestVersion(info, files) };
 }
 
 export function explainNexusError(error) {
@@ -114,7 +188,7 @@ export function explainNexusError(error) {
 // Looks at every watched mod of one guild and returns what changed.
 //
 //   mods      the guild's saved list: { "<domain>/<id>": { domain, id, name, version } }
-//   nexus     { getMod, getChangelogs }
+//   nexus     { getMod, getFiles, getChangelogs }
 //   cache     shared between guilds during one round, so a mod watched by
 //             several servers is only asked for once
 //
@@ -129,9 +203,13 @@ export async function findUpdates(mods, nexus, cache = new Map()) {
 
   for (const [key, mod] of Object.entries(mods ?? {})) {
     let info;
+    let version;
     try {
-      if (!cache.has(key)) cache.set(key, await nexus.getMod(mod));
-      info = cache.get(key);
+      // If either call fails the mod is skipped this round. Falling back to
+      // the page version alone could look like a step back (page 1.1.1 after
+      // the file said 1.2.0) and announce an old version.
+      if (!cache.has(key)) cache.set(key, await lookUp(nexus, mod));
+      ({ info, version } = cache.get(key));
     } catch (error) {
       patches[key] = { lastError: explainNexusError(error) };
       if (error?.status === 429 || error?.status === 401) {
@@ -141,7 +219,6 @@ export async function findUpdates(mods, nexus, cache = new Map()) {
       continue;
     }
 
-    const version = String(info?.version ?? "").trim();
     const patch = { name: info?.name ?? mod.name, lastError: null };
 
     if (!version) {
@@ -163,7 +240,8 @@ export async function findUpdates(mods, nexus, cache = new Map()) {
         // the announcement still goes out, just without the list of changes
         if (error?.status === 429) stop = true;
       }
-      updates.push({ mod: { ...mod, name: patch.name }, previous: mod.version, info, changelog });
+      // the card reads info.version, so give it the version that changed
+      updates.push({ mod: { ...mod, name: patch.name }, previous: mod.version, info: { ...info, version }, changelog });
       patches[key] = { ...patch, version };
       if (stop) break;
       continue;
@@ -198,6 +276,113 @@ export function buildUpdateEmbed({ mod, previous, info, changelog }) {
   return embed;
 }
 
+// ---- New mod releases ------------------------------------------------------
+// A second, separate announcement: when the owner of the API key publishes a
+// mod that was not on Nexus before, it is announced in its own channel with
+// @everyone, and the mod is added to the watched list so its updates are
+// announced from then on.
+//
+// Per guild the config keeps releasesChannelId and releasesKnown (the keys of
+// every mod already seen). Setting the channel up fills releasesKnown with the
+// mods that are already out, so only later ones are announced.
+
+// Mods in `published` that are not in `known`. A guild that was never set up
+// (known is not a list) gets nothing, so nothing old is ever announced.
+export function findNewReleases(known, published) {
+  if (!Array.isArray(known)) return [];
+  const seen = new Set(known);
+  return (published ?? []).filter((mod) => !seen.has(mod.key));
+}
+
+export function buildReleaseEmbed(mod) {
+  const summary = String(mod.summary ?? "")
+    .replace(/<br\s*\/?>/gi, "\n")
+    .replace(/<[^>]+>/g, "")
+    .trim();
+
+  const embed = new EmbedBuilder()
+    .setColor(0x3ba55d)
+    .setAuthor({ name: "🚀 New mod release" })
+    .setTitle(String(mod.name ?? "New mod").slice(0, 256))
+    .setURL(modPageUrl(mod))
+    .setDescription(summary ? summary.slice(0, 3500) : "A brand new mod is out.")
+    .addFields({ name: "Game", value: String(mod.gameName ?? mod.domain).slice(0, 1024), inline: true })
+    .setTimestamp();
+
+  if (mod.version) embed.addFields({ name: "Version", value: mod.version.slice(0, 1024), inline: true });
+  embed.addFields({ name: "Get it", value: `[Nexus Mods page](${modPageUrl(mod)}?tab=files)`, inline: true });
+  if (mod.pictureUrl) embed.setImage(mod.pictureUrl);
+  return embed;
+}
+
+async function announceRelease(client, guildId, config, mod) {
+  const guild = await client.guilds.fetch(guildId).catch(() => null);
+  const channel = guild ? await guild.channels.fetch(config.releasesChannelId).catch(() => null) : null;
+  if (!channel?.isTextBased()) return false;
+
+  await channel.send({
+    content: `@everyone **${mod.name}** just released on Nexus Mods!`,
+    embeds: [buildReleaseEmbed(mod)],
+    allowedMentions: { parse: ["everyone"] },
+  });
+  return true;
+}
+
+// The key owner's Nexus user id never changes, so it is asked for once.
+let authorId = null;
+async function getAuthorId(nexus) {
+  if (!authorId) authorId = (await nexus.getMe())?.user_id ?? null;
+  if (!authorId) throw new NexusError(0, "Nexus did not say who owns the API key");
+  return authorId;
+}
+
+export async function getPublishedMods(nexus) {
+  return nexus.getAuthorMods(await getAuthorId(nexus));
+}
+
+// One round for every guild that has a releases channel. Returns how many
+// announcements went out.
+async function checkReleases(client, nexus) {
+  const all = await readJSON(CONFIG_PATH);
+  const guilds = Object.entries(all).filter(
+    ([, config]) => config?.releasesChannelId && Array.isArray(config.releasesKnown)
+  );
+  if (guilds.length === 0) return 0;
+
+  const published = await getPublishedMods(nexus);
+  let posted = 0;
+
+  for (const [guildId, config] of guilds) {
+    const sent = [];
+    for (const mod of findNewReleases(config.releasesKnown, published)) {
+      try {
+        // Channel gone or no permission: it stays unseen and is tried again
+        // next round, once that is fixed.
+        if (await announceRelease(client, guildId, config, mod)) sent.push(mod);
+      } catch (error) {
+        console.error("Error posting a new mod announcement:", error);
+      }
+    }
+    if (sent.length === 0) continue;
+    posted += sent.length;
+
+    await updateJSON(CONFIG_PATH, (data) => {
+      const current = data[guildId];
+      if (!current) return;
+      current.releasesKnown = [...new Set([...(current.releasesKnown ?? []), ...sent.map((mod) => mod.key)])];
+      current.mods = { ...(current.mods ?? {}) };
+      for (const mod of sent) {
+        if (current.mods[mod.key] || Object.keys(current.mods).length >= MAX_MODS_PER_GUILD) continue;
+        // version null: the update check records it on its first look, so
+        // the release is not announced a second time as an update
+        current.mods[mod.key] = { domain: mod.domain, id: mod.id, name: mod.name, version: null, lastError: null };
+      }
+    });
+  }
+
+  return posted;
+}
+
 async function savePatches(guildId, patches) {
   if (Object.keys(patches).length === 0) return;
   await updateJSON(CONFIG_PATH, (data) => {
@@ -228,10 +413,11 @@ async function announce(client, guildId, config, update) {
 // couldn't be posted.
 async function checkGuild(client, guildId, config, nexus, cache) {
   if (!config?.channelId || !config.mods || Object.keys(config.mods).length === 0) {
-    return { posted: 0, failed: 0, stop: false };
+    return { checked: 0, posted: 0, failed: 0, unchecked: 0, stop: false };
   }
 
   const { updates, patches, stop } = await findUpdates(config.mods, nexus, cache);
+  const unchecked = Object.values(patches).filter((patch) => patch.lastError).length;
 
   let posted = 0;
   for (const update of updates) {
@@ -251,7 +437,7 @@ async function checkGuild(client, guildId, config, nexus, cache) {
   }
 
   await savePatches(guildId, patches);
-  return { posted, failed: updates.length - posted, stop };
+  return { checked: Object.keys(config.mods).length, posted, failed: updates.length - posted, unchecked, stop };
 }
 
 // Set while any check runs: two at once would announce the same version twice.
@@ -261,13 +447,38 @@ async function checkEveryGuild(client) {
   const apiKey = process.env.NEXUS_API_KEY;
   if (!apiKey || roundRunning) return;
   roundRunning = true;
+  const nexus = createNexusClient(apiKey);
+
+  // New mods first, so one released this round is already on the watched
+  // list when the update check reads it.
+  try {
+    const released = await checkReleases(client, nexus);
+    if (released) console.log(`Mod releases: announced ${released} new mod${released === 1 ? "" : "s"}`);
+  } catch (error) {
+    console.error(`Mod releases: could not check for new mods. ${explainNexusError(error)}`);
+  }
+
   try {
     const all = await readJSON(CONFIG_PATH);
-    const nexus = createNexusClient(apiKey);
     const cache = new Map();
+    const total = { checked: 0, posted: 0, failed: 0, unchecked: 0 };
+    let stopped = false;
     for (const [guildId, config] of Object.entries(all)) {
-      const { stop } = await checkGuild(client, guildId, config, nexus, cache);
-      if (stop) break;
+      const result = await checkGuild(client, guildId, config, nexus, cache);
+      for (const key of Object.keys(total)) total[key] += result[key];
+      if (result.stop) {
+        stopped = true;
+        break;
+      }
+    }
+    // One line per round, so `pm2 logs duskbot` shows the checks are running.
+    if (total.checked) {
+      console.log(
+        `Mod updates: checked ${total.checked}, announced ${total.posted}` +
+          (total.failed ? `, ${total.failed} could not be posted` : "") +
+          (total.unchecked ? `, ${total.unchecked} could not be checked (see /modupdates list)` : "") +
+          (stopped ? ", Nexus asked to slow down so the round stopped early" : "")
+      );
     }
   } catch (error) {
     console.error("Error checking for mod updates:", error);
@@ -284,8 +495,7 @@ function describeMod(mod) {
 }
 
 // The answer to /modupdates check. When nothing changed it lists the version
-// Nexus reports for each mod, because that is the usual surprise: uploading a
-// file doesn't change the version on the mod's page unless the author does.
+// Nexus reports for each mod, so it's clear what the bot is comparing with.
 export function describeCheck({ posted, failed, stop, problems, mods, channelId }) {
   const plural = (count, word) => `${count} ${word}${count === 1 ? "" : "s"}`;
   const lines = [];
@@ -298,10 +508,10 @@ export function describeCheck({ posted, failed, stop, problems, mods, channelId 
   if (stop) lines.push("⚠️ Nexus stopped answering partway, so not every mod was checked.");
   if (problems) lines.push(`⚠️ ${plural(problems, "mod")} could not be checked — see \`/modupdates list\`.`);
   if (!posted && !failed) {
-    lines.unshift("✅ Checked: nothing new. These are the versions on each mod's Nexus page:");
+    lines.unshift("✅ Checked: nothing new. These are the versions Nexus lists right now:");
     lines.push(...mods.map((mod) => `• ${mod.name} — ${mod.version ?? "no version listed"}`));
     lines.push(
-      "If you just uploaded a file, make sure you also changed the version on the page. Nexus can take a few minutes to show it."
+      "If you just uploaded a file, check that it's a main file with a new version number. Nexus can take a few minutes to show it."
     );
   }
   return lines.join("\n").slice(0, 2000);
@@ -360,6 +570,69 @@ export function registerModUpdateHandlers(client) {
           return;
         }
 
+        if (subcommand === "releases") {
+          if (interaction.options.getBoolean("disable")) {
+            // releasesKnown stays, so turning it back on later does not
+            // announce the mods that came out in between as brand new
+            await setGuildValue(CONFIG_PATH, guildId, { releasesChannelId: null });
+            await interaction.editReply("✅ New mod announcements are off.");
+            return;
+          }
+          const channel = interaction.options.getChannel("channel");
+          if (!channel) {
+            await interaction.editReply(
+              "`channel` is required to set this up (or pass `disable:true` to turn it off)."
+            );
+            return;
+          }
+          if (channel.type !== ChannelType.GuildText && channel.type !== ChannelType.GuildAnnouncement) {
+            await interaction.editReply("Pick a text or announcement channel.");
+            return;
+          }
+          if (!apiKey) {
+            await interaction.editReply(noKey);
+            return;
+          }
+
+          let published;
+          try {
+            published = await getPublishedMods(createNexusClient(apiKey));
+          } catch (error) {
+            await interaction.editReply(explainNexusError(error));
+            return;
+          }
+
+          // everything already out counts as seen; only later mods are announced
+          await updateJSON(CONFIG_PATH, (data) => {
+            const current = { ...(data[guildId] ?? {}) };
+            current.releasesChannelId = channel.id;
+            current.releasesKnown = [
+              ...new Set([...(current.releasesKnown ?? []), ...published.map((mod) => mod.key)]),
+            ];
+            data[guildId] = current;
+          });
+
+          const needed = [
+            [PermissionFlagsBits.ViewChannel, "View Channel"],
+            [PermissionFlagsBits.SendMessages, "Send Messages"],
+            [PermissionFlagsBits.EmbedLinks, "Embed Links"],
+            [PermissionFlagsBits.MentionEveryone, "Mention @everyone"],
+          ];
+          const allowed = channel.permissionsFor(interaction.guild.members.me);
+          const missing = needed.filter(([flag]) => !allowed?.has(flag)).map(([, name]) => name);
+
+          await interaction.editReply({
+            content:
+              `✅ New mods will be announced in <#${channel.id}> with @everyone. ` +
+              `${published.length} mod${published.length === 1 ? " is" : "s are"} already out and won't be announced; the next one you publish on Nexus will be.` +
+              (missing.length
+                ? `\n\n⚠️ The bot is missing these permissions in that channel: ${missing.join(", ")}.`
+                : ""),
+            allowedMentions: { parse: [] },
+          });
+          return;
+        }
+
         if (subcommand === "add") {
           const parsed = parseModUrl(interaction.options.getString("url", true));
           if (!parsed) {
@@ -385,8 +658,9 @@ export function registerModUpdateHandlers(client) {
           }
 
           let info;
+          let version;
           try {
-            info = await createNexusClient(apiKey).getMod(parsed);
+            ({ info, version } = await lookUp(createNexusClient(apiKey), parsed));
           } catch (error) {
             await interaction.editReply(explainNexusError(error));
             return;
@@ -396,7 +670,7 @@ export function registerModUpdateHandlers(client) {
             domain: parsed.domain,
             id: parsed.id,
             name: info.name ?? `${parsed.domain} #${parsed.id}`,
-            version: String(info.version ?? "").trim() || null,
+            version: version || null,
             lastError: null,
           };
           await updateJSON(CONFIG_PATH, (data) => {
@@ -439,13 +713,16 @@ export function registerModUpdateHandlers(client) {
           const where = config.channelId
             ? `Announcements go to <#${config.channelId}>` + (config.roleId ? `, pinging <@&${config.roleId}>.` : ".")
             : "No channel is set yet — use `/modupdates setup`.";
+          const releases = config.releasesChannelId
+            ? `\nNew mods are announced in <#${config.releasesChannelId}> with @everyone.`
+            : "";
           const list = mods.length
             ? mods.map(describeMod).join("\n")
             : "No mods are being watched. Add one with `/modupdates add`.";
           const warning = apiKey ? "" : `⚠️ ${noKey}\n\n`;
           await interaction.editReply({
             // Discord stops a message at 2000 characters
-            content: `${warning}${where}\n\n${list}`.slice(0, 2000),
+            content: `${warning}${where}${releases}\n\n${list}`.slice(0, 2000),
             allowedMentions: { parse: [] },
           });
           return;

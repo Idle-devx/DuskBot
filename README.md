@@ -112,6 +112,7 @@ The bot has 10 commands: `/ask`, `/gif`, `/info`, `/mod`, `/code`, `/close`, `/f
 | `/voicecreate-setup` `/ask-setup` | `/setup voice` `/setup ask` |
 | `/reactionrole-setup` `-add` `-remove` | `/reactionrole create` `add` `remove` |
 | `/modupdates-setup` `-add` `-remove` `-list` `-check` | `/modupdates setup` `add` `remove` `list` `check` |
+| `/modreleases-setup` | `/modupdates releases` |
 
 `/ask`, `/gif`, `/forum` and `/close` didn't change, and neither did any command's options. Server configuration is kept.
 
@@ -322,11 +323,16 @@ Admin-only command. Whenever someone joins `trigger_channel`, the bot creates a 
 /modupdates remove mod:[page address, or part of the name]
 /modupdates list
 /modupdates check
+/modupdates releases channel:[text channel]
 ```
 
 Admin-only commands. Pick a channel with `/modupdates setup`, then add each mod to watch with `/modupdates add` (paste the address of its Nexus page). Every 10 minutes the bot asks Nexus for each watched mod's current version, and when one changes it posts a card in the channel with the mod's name, the old and new version, that version's changelog as written on the Nexus page (or the mod's summary when there is none), and a link to the files. A mod's version at the moment you add it is only recorded, not announced. `/modupdates check` runs the check immediately instead of waiting, and `/modupdates list` shows what is being watched along with the reason for any mod that could not be checked. Run `/modupdates setup disable:true` to stop the announcements without losing the list.
 
-This needs `NEXUS_API_KEY` in `.env`; without it the commands say so and the background check stays off. A personal key allows 2,500 requests a day, and the bot makes one per watched mod per check, so a server can watch up to 25 mods. Saved per-server in `data/modupdates-config.json`. All of this logic lives in `src/handlers/modUpdates.js`; `npm run test:mod-updates` runs its checker offline against a stand-in for Nexus.
+A mod's current version is the version of its newest main file, so a new upload is announced even if the "Version" box on the mod page was not changed; the page version is only used for a mod with no main file.
+
+`/modupdates releases` picks a second channel for brand new mods: when the owner of the API key publishes a mod that was not on Nexus before, the bot posts a card there with `@everyone` (name, game, version, summary, picture and link) and adds the mod to the watched list so its updates are announced too. The mods already out when you set it up are only recorded, never announced. The bot needs the *Mention @everyone* permission in that channel; the command warns if it is missing. `/modupdates releases disable:true` turns it off.
+
+This needs `NEXUS_API_KEY` in `.env`; without it the commands say so and the background check stays off. A personal key allows 20,000 requests a day, and each check makes two per watched mod plus one for the list of new mods, so a server can watch up to 25 mods. Saved per-server in `data/modupdates-config.json`. All of this logic lives in `src/handlers/modUpdates.js`; `npm run test:mod-updates` runs its checker offline against a stand-in for Nexus.
 
 ### Code snippet storage
 

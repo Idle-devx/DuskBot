@@ -68,6 +68,7 @@ El bot tiene 10 comandos: `/ask`, `/gif`, `/info`, `/mod`, `/code`, `/close`, `/
 | `/voicecreate-setup` `/ask-setup` | `/setup voice` `/setup ask` |
 | `/reactionrole-setup` `-add` `-remove` | `/reactionrole create` `add` `remove` |
 | `/modupdates-setup` `-add` `-remove` `-list` `-check` | `/modupdates setup` `add` `remove` `list` `check` |
+| `/modreleases-setup` | `/modupdates releases` |
 
 `/ask`, `/gif`, `/forum` y `/close` no cambiaron, y las opciones de cada comando tampoco. La configuración de cada servidor se conserva.
 
@@ -232,9 +233,14 @@ Comando solo para administradores. Cada vez que alguien se une a `trigger_channe
 /modupdates remove mod:[dirección de la página, o parte del nombre]
 /modupdates list
 /modupdates check
+/modupdates releases channel:[canal de texto]
 ```
 
 Comandos solo para administradores. Elige un canal con `/modupdates setup` y agrega cada mod con `/modupdates add` (pega la dirección de su página en Nexus). Cada 10 minutos el bot le pregunta a Nexus la versión actual de cada mod, y cuando cambia publica una tarjeta en el canal con el nombre del mod, la versión anterior y la nueva, el registro de cambios de esa versión tal como está en la página de Nexus (o el resumen del mod si no hay), y un enlace a los archivos. La versión que tiene un mod al agregarlo solo se guarda, no se anuncia. `/modupdates check` revisa en el momento, y `/modupdates list` muestra qué se está vigilando y el motivo de cualquier mod que no se pudo revisar. `/modupdates setup disable:true` detiene los avisos sin perder la lista.
+
+La versión de un mod es la de su archivo principal más nuevo, así que una subida nueva se anuncia aunque no cambies la versión en la página.
+
+`/modupdates releases` elige otro canal para mods recién publicados: cuando el dueño de la API key publica un mod nuevo, el bot lo anuncia ahí con `@everyone` y empieza a vigilar sus actualizaciones. Los que ya existían al configurarlo no se anuncian. El bot necesita el permiso *Mencionar @everyone* en ese canal. `/modupdates releases disable:true` lo apaga.
 
 Requiere `NEXUS_API_KEY` en `.env`; sin ella los comandos lo indican y la revisión automática queda apagada. Límite de 25 mods por servidor. Se guarda por servidor en `data/modupdates-config.json`. Toda la lógica está en `src/handlers/modUpdates.js`; `npm run test:mod-updates` prueba el verificador sin conexión.
 
