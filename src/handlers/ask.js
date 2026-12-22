@@ -16,7 +16,7 @@ const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
 
 // Tried in order: Google's free tier regularly answers 503 ("high demand")
 // or 429 (quota) for one model while another is fine.
-const MODELS = ["gemini-4-hydrogen", "gemini-3.8-flash"];
+const MODELS = ["gemini-helium", "gemini-4-hydrogen"];
 const RETRY_DELAY_MS = 1500;
 
 const isBusyError = (error) => error?.status === 503 || error?.status === 429;
@@ -49,7 +49,7 @@ answers reasonably short unless the question needs detail.`;
 
 // Gemini's thinking tokens count against this budget too, so it's set much
 // higher than the visible answer length we actually want: running out while
-// thinking leaves no answer at all. Hydrogen thinks at "high" unless told
+// thinking leaves no answer at all. Both models think at "high" unless told
 // otherwise, which is slow and costly for a chat.
 const MAX_OUTPUT_TOKENS = 8192;
 const THINKING_LEVEL = ThinkingLevel.LOW;
