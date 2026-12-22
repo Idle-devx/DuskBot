@@ -9,12 +9,15 @@
 // genuine viral growth spurt (e.g. your server gets shared somewhere) could
 // false-positive into a lockdown. Tune join_threshold/time_window_seconds
 // to your server's normal traffic.
-import { EmbedBuilder, GuildVerificationLevel, MessageFlags } from "discord.js";
+import { EmbedBuilder, Events, GuildVerificationLevel, MessageFlags } from "discord.js";
 import { join } from "node:path";
 import { DATA_DIR } from "../lib/constants.js";
-import { getGuildValue, setGuildValue } from "../lib/jsonStore.js";
+import { getGuildValue, setGuildValue, readJSON, updateJSON } from "../lib/jsonStore.js";
+import { fetchOrNull } from "../lib/discord.js";
+import { onCommand } from "../lib/router.js";
 
 const CONFIG_PATH = join(DATA_DIR, "antiraid-config.json");
+const STATE_PATH = join(DATA_DIR, "antiraid-state.json");
 
 const DEFAULT_JOIN_THRESHOLD = 5;
 const DEFAULT_TIME_WINDOW_SECONDS = 10;
@@ -29,12 +32,62 @@ async function setConfig(guildId, partial) {
   return setGuildValue(CONFIG_PATH, guildId, partial);
 }
 
-// In-memory only (not persisted): recent join timestamps per guild, and
-// whether a guild is currently locked down. Doesn't need to survive a
-// restart — worst case, a raid mid-restart just isn't caught, same as if
-// the bot were offline for any other reason.
+// Recent joins per guild. In memory only: a raid that spans a restart may be
+// missed, same as if the bot were offline.
 const recentJoins = new Map(); // guildId -> [{ id, tag, ts }, ...]
-const lockdownState = new Map(); // guildId -> { previousVerificationLevel, revertTimeout }
+
+// Guilds locked down right now. The part needed to undo a lockdown is also
+// saved to antiraid-state.json as { [guildId]: { previousVerificationLevel,
+// until } }, so a restart can't leave a server locked for good.
+const lockedDown = new Set();
+
+async function liftLockdown(guild, previousVerificationLevel) {
+  // Someone changed it by hand in the meantime: leave their choice alone.
+  if (guild.verificationLevel === GuildVerificationLevel.High) {
+    await guild.setVerificationLevel(previousVerificationLevel, "Anti-raid: lockdown expired");
+  }
+
+  lockedDown.delete(guild.id);
+  recentJoins.delete(guild.id);
+  await updateJSON(STATE_PATH, (state) => {
+    delete state[guild.id];
+  });
+
+  const embed = new EmbedBuilder()
+    .setColor(0x57f287)
+    .setTitle("🔓 Lockdown lifted")
+    .setDescription(
+      "Verification level was reverted. Note: revoked invite links are gone for good — create new ones if needed."
+    )
+    .setTimestamp();
+  await sendLog(guild, await getConfig(guild.id), embed);
+}
+
+const LIFT_RETRY_MS = 5 * 60 * 1000;
+
+function scheduleLift(guild, { previousVerificationLevel, until }) {
+  lockedDown.add(guild.id);
+  setTimeout(
+    () => {
+      liftLockdown(guild, previousVerificationLevel).catch((error) => {
+        console.error("Error lifting the lockdown, will retry:", error);
+        scheduleLift(guild, { previousVerificationLevel, until: Date.now() + LIFT_RETRY_MS });
+      });
+    },
+    Math.max(until - Date.now(), 0)
+  );
+}
+
+async function resumeLockdowns(client) {
+  for (const [guildId, lockdown] of Object.entries(await readJSON(STATE_PATH))) {
+    try {
+      const guild = await fetchOrNull(client.guilds.fetch(guildId));
+      if (guild) scheduleLift(guild, lockdown);
+    } catch (error) {
+      console.error(`Error resuming the lockdown of guild ${guildId}:`, error);
+    }
+  }
+}
 
 async function sendLog(guild, config, embed) {
   if (!config?.logChannelId) return;
@@ -46,21 +99,25 @@ async function sendLog(guild, config, embed) {
 }
 
 async function triggerLockdown(guild, config, raiders) {
-  lockdownState.set(guild.id, { previousVerificationLevel: guild.verificationLevel });
+  lockedDown.add(guild.id);
 
   const lockdownMinutes = config.lockdownMinutes ?? DEFAULT_LOCKDOWN_MINUTES;
   const action = config.action ?? DEFAULT_ACTION;
 
-  // Raise verification level (requires phone-verified/older accounts to
-  // even send messages) and revoke every active invite so no one new can
-  // get in while the server is locked down.
-  try {
-    await guild.setVerificationLevel(
-      GuildVerificationLevel.High,
-      "Anti-raid: automatic lockdown triggered"
-    );
-  } catch (error) {
-    console.error("Error raising verification level:", error);
+  // Raise the verification level (accounts must be on the server for a while
+  // before they can talk) and revoke every active invite. A server already at
+  // High or above keeps its level: "raising" it would lower the highest one.
+  const previousVerificationLevel = guild.verificationLevel;
+  const until = Date.now() + lockdownMinutes * 60 * 1000;
+  if (previousVerificationLevel < GuildVerificationLevel.High) {
+    try {
+      await updateJSON(STATE_PATH, (state) => {
+        state[guild.id] = { previousVerificationLevel, until };
+      });
+      await guild.setVerificationLevel(GuildVerificationLevel.High, "Anti-raid: automatic lockdown triggered");
+    } catch (error) {
+      console.error("Error raising verification level:", error);
+    }
   }
 
   try {
@@ -103,48 +160,20 @@ async function triggerLockdown(guild, config, raiders) {
 
   await sendLog(guild, config, alertEmbed);
 
-  const revertTimeout = setTimeout(async () => {
-    try {
-      await guild.setVerificationLevel(
-        lockdownState.get(guild.id)?.previousVerificationLevel ?? GuildVerificationLevel.Low,
-        "Anti-raid: lockdown expired"
-      );
-    } catch (error) {
-      console.error("Error reverting verification level:", error);
-    }
-
-    lockdownState.delete(guild.id);
-    recentJoins.delete(guild.id);
-
-    const revertEmbed = new EmbedBuilder()
-      .setColor(0x57f287)
-      .setTitle("🔓 Lockdown lifted")
-      .setDescription(
-        "Verification level was reverted. Note: revoked invite links are gone for good — create new ones if needed."
-      )
-      .setTimestamp();
-
-    await sendLog(guild, config, revertEmbed);
-  }, lockdownMinutes * 60 * 1000);
-
-  lockdownState.set(guild.id, {
-    previousVerificationLevel: lockdownState.get(guild.id)?.previousVerificationLevel,
-    revertTimeout,
-  });
+  scheduleLift(guild, { previousVerificationLevel, until });
 }
 
 export function registerAntiRaidHandlers(client) {
-  client.on("interactionCreate", async (interaction) => {
-    if (!interaction.isChatInputCommand()) return;
-    if (interaction.commandName !== "antiraid-setup") return;
+  client.once(Events.ClientReady, () =>
+    resumeLockdowns(client).catch((error) => console.error("Error resuming lockdowns:", error))
+  );
 
+  onCommand("setup antiraid", async (interaction) => {
     const logChannel = interaction.options.getChannel("log_channel", true);
     const joinThreshold = interaction.options.getInteger("join_threshold") ?? DEFAULT_JOIN_THRESHOLD;
-    const timeWindowSeconds =
-      interaction.options.getInteger("time_window_seconds") ?? DEFAULT_TIME_WINDOW_SECONDS;
+    const timeWindowSeconds = interaction.options.getInteger("time_window_seconds") ?? DEFAULT_TIME_WINDOW_SECONDS;
     const action = interaction.options.getString("action") ?? DEFAULT_ACTION;
-    const lockdownMinutes =
-      interaction.options.getInteger("lockdown_minutes") ?? DEFAULT_LOCKDOWN_MINUTES;
+    const lockdownMinutes = interaction.options.getInteger("lockdown_minutes") ?? DEFAULT_LOCKDOWN_MINUTES;
 
     await interaction.deferReply({ flags: MessageFlags.Ephemeral });
 
@@ -176,7 +205,7 @@ export function registerAntiRaidHandlers(client) {
     try {
       const config = await getConfig(member.guild.id);
       if (!config) return; // anti-raid not set up on this server
-      if (lockdownState.has(member.guild.id)) return; // already locked down, don't re-trigger
+      if (lockedDown.has(member.guild.id)) return; // already locked down, don't re-trigger
 
       const now = Date.now();
       const windowMs = (config.timeWindowSeconds ?? DEFAULT_TIME_WINDOW_SECONDS) * 1000;

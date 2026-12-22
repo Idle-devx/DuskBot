@@ -10,6 +10,7 @@ import { ChannelType, EmbedBuilder, Events, MessageFlags, PermissionFlagsBits } 
 import { join } from "node:path";
 import { DATA_DIR } from "../lib/constants.js";
 import { getGuildValue, setGuildValue, updateJSON, readJSON } from "../lib/jsonStore.js";
+import { onCommand } from "../lib/router.js";
 
 const CONFIG_PATH = join(DATA_DIR, "modupdates-config.json");
 
@@ -23,14 +24,7 @@ const CHECK_EVERY_MS = 10 * 60 * 1000;
 const FIRST_CHECK_AFTER_MS = 30 * 1000;
 const MAX_MODS_PER_GUILD = 25;
 
-const COMMANDS = [
-  "modupdates-setup",
-  "modupdates-add",
-  "modupdates-remove",
-  "modupdates-list",
-  "modupdates-check",
-  "modreleases-setup",
-];
+const SUBCOMMANDS = ["setup", "add", "remove", "list", "check", "releases"];
 
 // Accepts the address as copied from the browser, with or without a tab or
 // query on the end:
@@ -350,7 +344,9 @@ export async function getPublishedMods(nexus) {
 // announcements went out.
 async function checkReleases(client, nexus) {
   const all = await readJSON(CONFIG_PATH);
-  const guilds = Object.entries(all).filter(([, config]) => config?.releasesChannelId && Array.isArray(config.releasesKnown));
+  const guilds = Object.entries(all).filter(
+    ([, config]) => config?.releasesChannelId && Array.isArray(config.releasesKnown)
+  );
   if (guilds.length === 0) return 0;
 
   const published = await getPublishedMods(nexus);
@@ -413,12 +409,15 @@ async function announce(client, guildId, config, update) {
   return true;
 }
 
-// One round for one guild. Returns how many announcements went out.
+// One round for one guild. `failed` counts new versions that were found but
+// couldn't be posted.
 async function checkGuild(client, guildId, config, nexus, cache) {
-  if (!config?.channelId || !config.mods || Object.keys(config.mods).length === 0) return { checked: 0, posted: 0, failed: 0, stop: false };
+  if (!config?.channelId || !config.mods || Object.keys(config.mods).length === 0) {
+    return { checked: 0, posted: 0, failed: 0, unchecked: 0, stop: false };
+  }
 
   const { updates, patches, stop } = await findUpdates(config.mods, nexus, cache);
-  const failed = Object.values(patches).filter((patch) => patch.lastError).length;
+  const unchecked = Object.values(patches).filter((patch) => patch.lastError).length;
 
   let posted = 0;
   for (const update of updates) {
@@ -438,9 +437,10 @@ async function checkGuild(client, guildId, config, nexus, cache) {
   }
 
   await savePatches(guildId, patches);
-  return { checked: Object.keys(config.mods).length, posted, failed, stop };
+  return { checked: Object.keys(config.mods).length, posted, failed: updates.length - posted, unchecked, stop };
 }
 
+// Set while any check runs: two at once would announce the same version twice.
 let roundRunning = false;
 
 async function checkEveryGuild(client) {
@@ -461,14 +461,13 @@ async function checkEveryGuild(client) {
   try {
     const all = await readJSON(CONFIG_PATH);
     const cache = new Map();
-    const total = { checked: 0, posted: 0, failed: 0, stop: false };
+    const total = { checked: 0, posted: 0, failed: 0, unchecked: 0 };
+    let stopped = false;
     for (const [guildId, config] of Object.entries(all)) {
       const result = await checkGuild(client, guildId, config, nexus, cache);
-      total.checked += result.checked;
-      total.posted += result.posted;
-      total.failed += result.failed;
+      for (const key of Object.keys(total)) total[key] += result[key];
       if (result.stop) {
-        total.stop = true;
+        stopped = true;
         break;
       }
     }
@@ -476,8 +475,9 @@ async function checkEveryGuild(client) {
     if (total.checked) {
       console.log(
         `Mod updates: checked ${total.checked}, announced ${total.posted}` +
-          (total.failed ? `, ${total.failed} could not be checked (see /modupdates-list)` : "") +
-          (total.stop ? ", Nexus asked to slow down so the round stopped early" : "")
+          (total.failed ? `, ${total.failed} could not be posted` : "") +
+          (total.unchecked ? `, ${total.unchecked} could not be checked (see /modupdates list)` : "") +
+          (stopped ? ", Nexus asked to slow down so the round stopped early" : "")
       );
     }
   } catch (error) {
@@ -494,6 +494,29 @@ function describeMod(mod) {
   return `• [${name}](${modPageUrl(mod)})${version}${problem}`;
 }
 
+// The answer to /modupdates check. When nothing changed it lists the version
+// Nexus reports for each mod, so it's clear what the bot is comparing with.
+export function describeCheck({ posted, failed, stop, problems, mods, channelId }) {
+  const plural = (count, word) => `${count} ${word}${count === 1 ? "" : "s"}`;
+  const lines = [];
+  if (posted) lines.push(`✅ Posted ${plural(posted, "update")} in <#${channelId}>.`);
+  if (failed) {
+    lines.push(
+      `⚠️ Found ${plural(failed, "update")} but couldn't post in <#${channelId}>. Check that the channel exists and that I can send messages and embeds there.`
+    );
+  }
+  if (stop) lines.push("⚠️ Nexus stopped answering partway, so not every mod was checked.");
+  if (problems) lines.push(`⚠️ ${plural(problems, "mod")} could not be checked — see \`/modupdates list\`.`);
+  if (!posted && !failed) {
+    lines.unshift("✅ Checked: nothing new. These are the versions Nexus lists right now:");
+    lines.push(...mods.map((mod) => `• ${mod.name} — ${mod.version ?? "no version listed"}`));
+    lines.push(
+      "If you just uploaded a file, check that it's a main file with a new version number. Nexus can take a few minutes to show it."
+    );
+  }
+  return lines.join("\n").slice(0, 2000);
+}
+
 export function registerModUpdateHandlers(client) {
   client.once(Events.ClientReady, () => {
     if (!process.env.NEXUS_API_KEY) {
@@ -504,216 +527,249 @@ export function registerModUpdateHandlers(client) {
     setInterval(() => checkEveryGuild(client), CHECK_EVERY_MS);
   });
 
-  client.on("interactionCreate", async (interaction) => {
-    if (!interaction.isChatInputCommand()) return;
-    if (!COMMANDS.includes(interaction.commandName)) return;
+  onCommand(
+    SUBCOMMANDS.map((name) => `modupdates ${name}`),
+    async (interaction) => {
+      const subcommand = interaction.options.getSubcommand();
+      await interaction.deferReply({ flags: MessageFlags.Ephemeral });
 
-    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+      const guildId = interaction.guild.id;
+      const apiKey = process.env.NEXUS_API_KEY;
+      const noKey =
+        "This needs a Nexus Mods API key. Whoever hosts the bot has to put `NEXUS_API_KEY=...` in its `.env` file and restart it. " +
+        "The key is at the bottom of <https://www.nexusmods.com/users/myaccount?tab=api+access>.";
 
-    const guildId = interaction.guild.id;
-    const apiKey = process.env.NEXUS_API_KEY;
-    const noKey =
-      "This needs a Nexus Mods API key. Whoever hosts the bot has to put `NEXUS_API_KEY=...` in its `.env` file and restart it. " +
-      "The key is at the bottom of <https://www.nexusmods.com/users/myaccount?tab=api+access>.";
-
-    try {
-      if (interaction.commandName === "modupdates-setup") {
-        if (interaction.options.getBoolean("disable")) {
-          await setGuildValue(CONFIG_PATH, guildId, { channelId: null, roleId: null });
-          await interaction.editReply("✅ Mod update announcements are off. The list of mods is kept; set a channel again to turn them back on.");
+      try {
+        if (subcommand === "setup") {
+          if (interaction.options.getBoolean("disable")) {
+            await setGuildValue(CONFIG_PATH, guildId, { channelId: null, roleId: null });
+            await interaction.editReply(
+              "✅ Mod update announcements are off. The list of mods is kept; set a channel again to turn them back on."
+            );
+            return;
+          }
+          const channel = interaction.options.getChannel("channel");
+          if (!channel) {
+            await interaction.editReply(
+              "`channel` is required to set this up (or pass `disable:true` to turn it off)."
+            );
+            return;
+          }
+          if (channel.type !== ChannelType.GuildText && channel.type !== ChannelType.GuildAnnouncement) {
+            await interaction.editReply("Pick a text or announcement channel.");
+            return;
+          }
+          const role = interaction.options.getRole("role");
+          await setGuildValue(CONFIG_PATH, guildId, { channelId: channel.id, roleId: role?.id ?? null });
+          await interaction.editReply(
+            `✅ Mod updates will be posted in <#${channel.id}>` +
+              (role ? `, pinging <@&${role.id}>` : "") +
+              `. Add the mods to watch with \`/modupdates add\`.` +
+              (apiKey ? "" : `\n\n⚠️ ${noKey}`)
+          );
           return;
         }
-        const channel = interaction.options.getChannel("channel");
-        if (!channel) {
-          await interaction.editReply("`channel` is required to set this up (or pass `disable:true` to turn it off).");
+
+        if (subcommand === "releases") {
+          if (interaction.options.getBoolean("disable")) {
+            // releasesKnown stays, so turning it back on later does not
+            // announce the mods that came out in between as brand new
+            await setGuildValue(CONFIG_PATH, guildId, { releasesChannelId: null });
+            await interaction.editReply("✅ New mod announcements are off.");
+            return;
+          }
+          const channel = interaction.options.getChannel("channel");
+          if (!channel) {
+            await interaction.editReply(
+              "`channel` is required to set this up (or pass `disable:true` to turn it off)."
+            );
+            return;
+          }
+          if (channel.type !== ChannelType.GuildText && channel.type !== ChannelType.GuildAnnouncement) {
+            await interaction.editReply("Pick a text or announcement channel.");
+            return;
+          }
+          if (!apiKey) {
+            await interaction.editReply(noKey);
+            return;
+          }
+
+          let published;
+          try {
+            published = await getPublishedMods(createNexusClient(apiKey));
+          } catch (error) {
+            await interaction.editReply(explainNexusError(error));
+            return;
+          }
+
+          // everything already out counts as seen; only later mods are announced
+          await updateJSON(CONFIG_PATH, (data) => {
+            const current = { ...(data[guildId] ?? {}) };
+            current.releasesChannelId = channel.id;
+            current.releasesKnown = [
+              ...new Set([...(current.releasesKnown ?? []), ...published.map((mod) => mod.key)]),
+            ];
+            data[guildId] = current;
+          });
+
+          const needed = [
+            [PermissionFlagsBits.ViewChannel, "View Channel"],
+            [PermissionFlagsBits.SendMessages, "Send Messages"],
+            [PermissionFlagsBits.EmbedLinks, "Embed Links"],
+            [PermissionFlagsBits.MentionEveryone, "Mention @everyone"],
+          ];
+          const allowed = channel.permissionsFor(interaction.guild.members.me);
+          const missing = needed.filter(([flag]) => !allowed?.has(flag)).map(([, name]) => name);
+
+          await interaction.editReply({
+            content:
+              `✅ New mods will be announced in <#${channel.id}> with @everyone. ` +
+              `${published.length} mod${published.length === 1 ? " is" : "s are"} already out and won't be announced; the next one you publish on Nexus will be.` +
+              (missing.length
+                ? `\n\n⚠️ The bot is missing these permissions in that channel: ${missing.join(", ")}.`
+                : ""),
+            allowedMentions: { parse: [] },
+          });
           return;
         }
-        if (channel.type !== ChannelType.GuildText && channel.type !== ChannelType.GuildAnnouncement) {
-          await interaction.editReply("Pick a text or announcement channel.");
+
+        if (subcommand === "add") {
+          const parsed = parseModUrl(interaction.options.getString("url", true));
+          if (!parsed) {
+            await interaction.editReply(
+              "That doesn't look like a Nexus mod page. It should look like `https://www.nexusmods.com/<game>/mods/<number>`."
+            );
+            return;
+          }
+          if (!apiKey) {
+            await interaction.editReply(noKey);
+            return;
+          }
+          const config = await getGuildValue(CONFIG_PATH, guildId, {});
+          if (config.mods?.[parsed.key]) {
+            await interaction.editReply(`Already watching ${describeMod(config.mods[parsed.key]).slice(2)}.`);
+            return;
+          }
+          if (Object.keys(config.mods ?? {}).length >= MAX_MODS_PER_GUILD) {
+            await interaction.editReply(
+              `This server already watches ${MAX_MODS_PER_GUILD} mods, which is the limit. Remove one first.`
+            );
+            return;
+          }
+
+          let info;
+          let version;
+          try {
+            ({ info, version } = await lookUp(createNexusClient(apiKey), parsed));
+          } catch (error) {
+            await interaction.editReply(explainNexusError(error));
+            return;
+          }
+
+          const mod = {
+            domain: parsed.domain,
+            id: parsed.id,
+            name: info.name ?? `${parsed.domain} #${parsed.id}`,
+            version: version || null,
+            lastError: null,
+          };
+          await updateJSON(CONFIG_PATH, (data) => {
+            data[guildId] = { ...(data[guildId] ?? {}) };
+            data[guildId].mods = { ...(data[guildId].mods ?? {}), [parsed.key]: mod };
+          });
+          await interaction.editReply(
+            `✅ Watching **${mod.name}** (currently ${mod.version ?? "no version listed"}). The next version that goes up will be announced` +
+              (config.channelId
+                ? ` in <#${config.channelId}>.`
+                : ` once you pick a channel with \`/modupdates setup\`.`)
+          );
           return;
         }
-        const role = interaction.options.getRole("role");
-        await setGuildValue(CONFIG_PATH, guildId, { channelId: channel.id, roleId: role?.id ?? null });
-        await interaction.editReply(
-          `✅ Mod updates will be posted in <#${channel.id}>` +
-            (role ? `, pinging <@&${role.id}>` : "") +
-            `. Add the mods to watch with \`/modupdates-add\`.` +
-            (apiKey ? "" : `\n\n⚠️ ${noKey}`)
-        );
-        return;
+
+        if (subcommand === "remove") {
+          const wanted = interaction.options.getString("mod", true).trim();
+          const parsed = parseModUrl(wanted);
+          const removed = await updateJSON(CONFIG_PATH, (data) => {
+            const mods = data[guildId]?.mods ?? {};
+            const key = parsed
+              ? parsed.key
+              : Object.keys(mods).find((k) => (mods[k].name ?? "").toLowerCase().includes(wanted.toLowerCase()));
+            if (!key || !mods[key]) return null;
+            const gone = mods[key];
+            delete mods[key];
+            return gone;
+          });
+          await interaction.editReply(
+            removed
+              ? `✅ No longer watching **${removed.name}**.`
+              : "No watched mod matches that. Use `/modupdates list` to see the names, or paste the mod's address."
+          );
+          return;
+        }
+
+        if (subcommand === "list") {
+          const config = await getGuildValue(CONFIG_PATH, guildId, {});
+          const mods = Object.values(config.mods ?? {});
+          const where = config.channelId
+            ? `Announcements go to <#${config.channelId}>` + (config.roleId ? `, pinging <@&${config.roleId}>.` : ".")
+            : "No channel is set yet — use `/modupdates setup`.";
+          const releases = config.releasesChannelId
+            ? `\nNew mods are announced in <#${config.releasesChannelId}> with @everyone.`
+            : "";
+          const list = mods.length
+            ? mods.map(describeMod).join("\n")
+            : "No mods are being watched. Add one with `/modupdates add`.";
+          const warning = apiKey ? "" : `⚠️ ${noKey}\n\n`;
+          await interaction.editReply({
+            // Discord stops a message at 2000 characters
+            content: `${warning}${where}${releases}\n\n${list}`.slice(0, 2000),
+            allowedMentions: { parse: [] },
+          });
+          return;
+        }
+
+        if (subcommand === "check") {
+          if (!apiKey) {
+            await interaction.editReply(noKey);
+            return;
+          }
+          const config = await getGuildValue(CONFIG_PATH, guildId, {});
+          if (!config.channelId) {
+            await interaction.editReply("Pick a channel first with `/modupdates setup`.");
+            return;
+          }
+          if (Object.keys(config.mods ?? {}).length === 0) {
+            await interaction.editReply("No mods are being watched. Add one with `/modupdates add`.");
+            return;
+          }
+          if (roundRunning) {
+            await interaction.editReply("A check is already running. Try again in a moment.");
+            return;
+          }
+          roundRunning = true;
+          let result;
+          try {
+            result = await checkGuild(client, guildId, config, createNexusClient(apiKey), new Map());
+          } finally {
+            roundRunning = false;
+          }
+          const after = await getGuildValue(CONFIG_PATH, guildId, {});
+          const problems = Object.values(after.mods ?? {}).filter((m) => m.lastError);
+          await interaction.editReply({
+            content: describeCheck({
+              ...result,
+              problems: problems.length,
+              mods: Object.values(after.mods ?? {}).filter((m) => !m.lastError),
+              channelId: config.channelId,
+            }),
+            allowedMentions: { parse: [] },
+          });
+          return;
+        }
+      } catch (error) {
+        console.error(`Error handling /modupdates ${subcommand}:`, error);
+        await interaction.editReply("Something went wrong. Check the bot's console for the details.").catch(() => {});
       }
-
-      if (interaction.commandName === "modreleases-setup") {
-        if (interaction.options.getBoolean("disable")) {
-          // releasesKnown stays, so turning it back on later does not
-          // announce the mods that came out in between as brand new
-          await setGuildValue(CONFIG_PATH, guildId, { releasesChannelId: null });
-          await interaction.editReply("✅ New mod announcements are off.");
-          return;
-        }
-        const channel = interaction.options.getChannel("channel");
-        if (!channel) {
-          await interaction.editReply("`channel` is required to set this up (or pass `disable:true` to turn it off).");
-          return;
-        }
-        if (channel.type !== ChannelType.GuildText && channel.type !== ChannelType.GuildAnnouncement) {
-          await interaction.editReply("Pick a text or announcement channel.");
-          return;
-        }
-        if (!apiKey) {
-          await interaction.editReply(noKey);
-          return;
-        }
-
-        let published;
-        try {
-          published = await getPublishedMods(createNexusClient(apiKey));
-        } catch (error) {
-          await interaction.editReply(explainNexusError(error));
-          return;
-        }
-
-        // everything already out counts as seen; only later mods are announced
-        await updateJSON(CONFIG_PATH, (data) => {
-          const current = { ...(data[guildId] ?? {}) };
-          current.releasesChannelId = channel.id;
-          current.releasesKnown = [...new Set([...(current.releasesKnown ?? []), ...published.map((mod) => mod.key)])];
-          data[guildId] = current;
-        });
-
-        const needed = [
-          [PermissionFlagsBits.ViewChannel, "View Channel"],
-          [PermissionFlagsBits.SendMessages, "Send Messages"],
-          [PermissionFlagsBits.EmbedLinks, "Embed Links"],
-          [PermissionFlagsBits.MentionEveryone, "Mention @everyone"],
-        ];
-        const allowed = channel.permissionsFor(interaction.guild.members.me);
-        const missing = needed.filter(([flag]) => !allowed?.has(flag)).map(([, name]) => name);
-
-        await interaction.editReply({
-          content:
-            `✅ New mods will be announced in <#${channel.id}> with @everyone. ` +
-            `${published.length} mod${published.length === 1 ? " is" : "s are"} already out and won't be announced; the next one you publish on Nexus will be.` +
-            (missing.length ? `\n\n⚠️ The bot is missing these permissions in that channel: ${missing.join(", ")}.` : ""),
-          allowedMentions: { parse: [] },
-        });
-        return;
-      }
-
-      if (interaction.commandName === "modupdates-add") {
-        const parsed = parseModUrl(interaction.options.getString("url", true));
-        if (!parsed) {
-          await interaction.editReply("That doesn't look like a Nexus mod page. It should look like `https://www.nexusmods.com/<game>/mods/<number>`.");
-          return;
-        }
-        if (!apiKey) {
-          await interaction.editReply(noKey);
-          return;
-        }
-        const config = await getGuildValue(CONFIG_PATH, guildId, {});
-        if (config.mods?.[parsed.key]) {
-          await interaction.editReply(`Already watching ${describeMod(config.mods[parsed.key]).slice(2)}.`);
-          return;
-        }
-        if (Object.keys(config.mods ?? {}).length >= MAX_MODS_PER_GUILD) {
-          await interaction.editReply(`This server already watches ${MAX_MODS_PER_GUILD} mods, which is the limit. Remove one first.`);
-          return;
-        }
-
-        let info;
-        let version;
-        try {
-          ({ info, version } = await lookUp(createNexusClient(apiKey), parsed));
-        } catch (error) {
-          await interaction.editReply(explainNexusError(error));
-          return;
-        }
-
-        const mod = {
-          domain: parsed.domain,
-          id: parsed.id,
-          name: info.name ?? `${parsed.domain} #${parsed.id}`,
-          version: version || null,
-          lastError: null,
-        };
-        await updateJSON(CONFIG_PATH, (data) => {
-          data[guildId] = { ...(data[guildId] ?? {}) };
-          data[guildId].mods = { ...(data[guildId].mods ?? {}), [parsed.key]: mod };
-        });
-        await interaction.editReply(
-          `✅ Watching **${mod.name}** (currently ${mod.version ?? "no version listed"}). The next version that goes up will be announced` +
-            (config.channelId ? ` in <#${config.channelId}>.` : ` once you pick a channel with \`/modupdates-setup\`.`)
-        );
-        return;
-      }
-
-      if (interaction.commandName === "modupdates-remove") {
-        const wanted = interaction.options.getString("mod", true).trim();
-        const parsed = parseModUrl(wanted);
-        const removed = await updateJSON(CONFIG_PATH, (data) => {
-          const mods = data[guildId]?.mods ?? {};
-          const key = parsed
-            ? parsed.key
-            : Object.keys(mods).find((k) => (mods[k].name ?? "").toLowerCase().includes(wanted.toLowerCase()));
-          if (!key || !mods[key]) return null;
-          const gone = mods[key];
-          delete mods[key];
-          return gone;
-        });
-        await interaction.editReply(
-          removed
-            ? `✅ No longer watching **${removed.name}**.`
-            : "No watched mod matches that. Use `/modupdates-list` to see the names, or paste the mod's address."
-        );
-        return;
-      }
-
-      if (interaction.commandName === "modupdates-list") {
-        const config = await getGuildValue(CONFIG_PATH, guildId, {});
-        const mods = Object.values(config.mods ?? {});
-        const where = config.channelId
-          ? `Announcements go to <#${config.channelId}>` + (config.roleId ? `, pinging <@&${config.roleId}>.` : ".")
-          : "No channel is set yet — use `/modupdates-setup`.";
-        const releases = config.releasesChannelId
-          ? `\nNew mods are announced in <#${config.releasesChannelId}> with @everyone.`
-          : "";
-        const list = mods.length ? mods.map(describeMod).join("\n") : "No mods are being watched. Add one with `/modupdates-add`.";
-        const warning = apiKey ? "" : `⚠️ ${noKey}\n\n`;
-        await interaction.editReply({
-          // Discord stops a message at 2000 characters
-          content: `${warning}${where}${releases}\n\n${list}`.slice(0, 2000),
-          allowedMentions: { parse: [] },
-        });
-        return;
-      }
-
-      if (interaction.commandName === "modupdates-check") {
-        if (!apiKey) {
-          await interaction.editReply(noKey);
-          return;
-        }
-        const config = await getGuildValue(CONFIG_PATH, guildId, {});
-        if (!config.channelId) {
-          await interaction.editReply("Pick a channel first with `/modupdates-setup`.");
-          return;
-        }
-        if (Object.keys(config.mods ?? {}).length === 0) {
-          await interaction.editReply("No mods are being watched. Add one with `/modupdates-add`.");
-          return;
-        }
-        const { posted, stop } = await checkGuild(client, guildId, config, createNexusClient(apiKey), new Map());
-        const after = await getGuildValue(CONFIG_PATH, guildId, {});
-        const problems = Object.values(after.mods ?? {}).filter((m) => m.lastError);
-        await interaction.editReply(
-          (posted ? `✅ Posted ${posted} update${posted === 1 ? "" : "s"} in <#${config.channelId}>.` : "✅ Checked: nothing new.") +
-            (stop ? "\n⚠️ Nexus asked the bot to slow down, so not every mod was checked." : "") +
-            (problems.length ? `\n⚠️ ${problems.length} mod${problems.length === 1 ? "" : "s"} could not be checked — see \`/modupdates-list\`.` : "")
-        );
-        return;
-      }
-    } catch (error) {
-      console.error(`Error handling /${interaction.commandName}:`, error);
-      await interaction.editReply("Something went wrong. Check the bot's console for the details.").catch(() => {});
     }
-  });
+  );
 }

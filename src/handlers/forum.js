@@ -1,11 +1,9 @@
 // /forum: creates a post in a forum channel, with up to 3 optional images.
-import { ChannelType, MessageFlags } from "discord.js";
+import { ChannelType, MessageFlags, PermissionFlagsBits } from "discord.js";
+import { onCommand } from "../lib/router.js";
 
-export function registerForumHandler(client) {
-  client.on("interactionCreate", async (interaction) => {
-    if (!interaction.isChatInputCommand()) return;
-    if (interaction.commandName !== "forum") return;
-
+export function registerForumHandler() {
+  onCommand("forum", async (interaction) => {
     const channel = interaction.options.getChannel("channel", true);
     const title = interaction.options.getString("title", true);
     const content = interaction.options.getString("content", true);
@@ -28,6 +26,12 @@ export function registerForumHandler(client) {
         message: {
           content: content,
           files: images.map((attachment) => attachment.url),
+          // The bot may be able to ping @everyone where this person can't.
+          allowedMentions: {
+            parse: interaction.memberPermissions.has(PermissionFlagsBits.MentionEveryone)
+              ? ["users", "roles", "everyone"]
+              : ["users"],
+          },
         },
       });
 
