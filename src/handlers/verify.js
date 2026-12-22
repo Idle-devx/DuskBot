@@ -1,17 +1,13 @@
 // Member verification system: posts a panel with a "Verify" button, grants a
 // role on click, and auto-kicks members who never verify within a
 // configurable window. Optionally greets each newly verified member in a
-// public channel (/verify-welcome).
-import {
-  EmbedBuilder,
-  ActionRowBuilder,
-  ButtonBuilder,
-  ButtonStyle,
-  MessageFlags,
-} from "discord.js";
+// public channel (/setup welcome).
+import { EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle, MessageFlags } from "discord.js";
 import { join } from "node:path";
 import { DATA_DIR } from "../lib/constants.js";
 import { getGuildValue, setGuildValue, updateJSON, readJSON } from "../lib/jsonStore.js";
+import { fetchOrNull } from "../lib/discord.js";
+import { onCommand, onComponent } from "../lib/router.js";
 
 const CONFIG_PATH = join(DATA_DIR, "verify-config.json");
 const STATE_PATH = join(DATA_DIR, "verify-state.json");
@@ -75,8 +71,10 @@ export function buildWelcomeText({ template, userId, helperMention }) {
   if (!text) text = helperMention ? DEFAULT_WELCOME : DEFAULT_WELCOME_NO_HELPER;
   if (!text.includes(USER_TOKEN)) text = `${USER_TOKEN} ${text}`;
   return text
-    .split(USER_TOKEN).join(user)
-    .split(HELPER_TOKEN).join(helperMention ?? "the staff");
+    .split(USER_TOKEN)
+    .join(user)
+    .split(HELPER_TOKEN)
+    .join(helperMention ?? "the staff");
 }
 
 // Only the new member is pinged. The helper's mention is shown as a
@@ -115,10 +113,7 @@ async function sendVerifyLog(guild, config, description) {
   const logChannel = await guild.channels.fetch(config.logChannelId).catch(() => null);
   if (!logChannel) return;
 
-  const embed = new EmbedBuilder()
-    .setColor(0x5865f2)
-    .setDescription(description)
-    .setTimestamp();
+  const embed = new EmbedBuilder().setColor(0x5865f2).setDescription(description).setTimestamp();
 
   await logChannel.send({ embeds: [embed] }).catch((error) => {
     console.error("Error sending verify log:", error);
@@ -134,20 +129,13 @@ function buildPanelEmbed() {
 
 function buildPanelRow() {
   return new ActionRowBuilder().addComponents(
-    new ButtonBuilder()
-      .setCustomId(VERIFY_BUTTON_ID)
-      .setLabel("Verify")
-      .setStyle(ButtonStyle.Success)
-      .setEmoji("✅")
+    new ButtonBuilder().setCustomId(VERIFY_BUTTON_ID).setLabel("Verify").setStyle(ButtonStyle.Success).setEmoji("✅")
   );
 }
 
 export function registerVerifyHandlers(client) {
-  // --- /verify-setup ---
-  client.on("interactionCreate", async (interaction) => {
-    if (!interaction.isChatInputCommand()) return;
-    if (interaction.commandName !== "verify-setup") return;
-
+  // --- /setup verify ---
+  onCommand("setup verify", async (interaction) => {
     const panelChannel = interaction.options.getChannel("panel_channel", true);
     const verifiedRole = interaction.options.getRole("verified_role", true);
     const kickHours = interaction.options.getInteger("kick_hours") ?? DEFAULT_KICK_HOURS;
@@ -181,11 +169,8 @@ export function registerVerifyHandlers(client) {
     }
   });
 
-  // --- /verify-welcome ---
-  client.on("interactionCreate", async (interaction) => {
-    if (!interaction.isChatInputCommand()) return;
-    if (interaction.commandName !== "verify-welcome") return;
-
+  // --- /setup welcome ---
+  onCommand("setup welcome", async (interaction) => {
     const channel = interaction.options.getChannel("channel");
     const helper = interaction.options.getMentionable("helper");
     const message = interaction.options.getString("message");
@@ -196,13 +181,17 @@ export function registerVerifyHandlers(client) {
     try {
       const current = await getConfig(interaction.guild.id);
       if (!current) {
-        await interaction.editReply("Set up verification first with `/verify-setup`. The welcome is sent when someone presses its Verify button.");
+        await interaction.editReply(
+          "Set up verification first with `/setup verify`. The welcome is sent when someone presses its Verify button."
+        );
         return;
       }
 
       if (disable) {
         await setConfig(interaction.guild.id, { welcomeChannelId: null });
-        await interaction.editReply("Welcome messages are off. Your message and helper are kept; run `/verify-welcome channel:` to turn them back on.");
+        await interaction.editReply(
+          "Welcome messages are off. Your message and helper are kept; run `/setup welcome channel:` to turn them back on."
+        );
         return;
       }
 
@@ -265,33 +254,30 @@ export function registerVerifyHandlers(client) {
   });
 
   // --- Verify button click ---
-  client.on("interactionCreate", async (interaction) => {
-    if (!interaction.isButton()) return;
-    if (interaction.customId !== VERIFY_BUTTON_ID) return;
-
+  onComponent(VERIFY_BUTTON_ID, async (interaction) => {
+    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
     const config = await getConfig(interaction.guild.id);
     if (!config) {
-      await interaction.reply({ content: "Verification isn't set up on this server.", flags: MessageFlags.Ephemeral });
+      await interaction.editReply("Verification isn't set up on this server.");
       return;
     }
 
     try {
       if (interaction.member.roles.cache.has(config.verifiedRoleId)) {
-        await interaction.reply({ content: "You're already verified!", flags: MessageFlags.Ephemeral });
+        await interaction.editReply("You're already verified!");
         return;
       }
 
       await interaction.member.roles.add(config.verifiedRoleId);
       await removePending(interaction.guild.id, interaction.member.id);
-      await interaction.reply({ content: "✅ You're verified! Welcome.", flags: MessageFlags.Ephemeral });
+      await interaction.editReply("✅ You're verified! Welcome.");
       await sendVerifyLog(interaction.guild, config, `✅ <@${interaction.member.id}> verified.`);
       await sendWelcome(interaction.guild, config, interaction.member.id);
     } catch (error) {
       console.error("Error verifying member:", error);
-      await interaction.reply({
-        content: "I couldn't give you the role. Ask a staff member to check my permissions (my role must be above the verified role).",
-        flags: MessageFlags.Ephemeral,
-      });
+      await interaction.editReply(
+        "I couldn't give you the role. Ask a staff member to check my permissions (my role must be above the verified role)."
+      );
     }
   });
 
@@ -317,7 +303,7 @@ export function registerVerifyHandlers(client) {
           if (hoursWaiting < kickHours) continue;
 
           try {
-            const member = await guild.members.fetch(userId).catch(() => null);
+            const member = await fetchOrNull(guild.members.fetch(userId));
             if (!member) {
               // They already left on their own.
               await removePending(guildId, userId);
@@ -332,11 +318,7 @@ export function registerVerifyHandlers(client) {
 
             await member.kick("Did not verify within the configured time window.");
             await removePending(guildId, userId);
-            await sendVerifyLog(
-              guild,
-              config,
-              `⏱️ <@${userId}> was kicked for not verifying within ${kickHours}h.`
-            );
+            await sendVerifyLog(guild, config, `⏱️ <@${userId}> was kicked for not verifying within ${kickHours}h.`);
           } catch (error) {
             console.error(`Error auto-kicking unverified member ${userId} in guild ${guildId}:`, error);
           }

@@ -1,12 +1,13 @@
 // /ask: sends the user's message to Gemini and replies with the model's
 // answer, splitting it into multiple messages if it's over Discord's 2000
-// character limit. /ask-setup lets each server replace the bot's default
+// character limit. /setup ask lets each server replace the bot's default
 // personality with its own.
 import { MessageFlags } from "discord.js";
 import { GoogleGenAI } from "@google/genai";
 import { join } from "node:path";
 import { DATA_DIR } from "../lib/constants.js";
 import { getGuildValue, setGuildValue } from "../lib/jsonStore.js";
+import { onCommand } from "../lib/router.js";
 import { sessionOwner, sessionEcho } from "../lib/session.js";
 
 const CONFIG_PATH = join(DATA_DIR, "ask-config.json");
@@ -20,7 +21,7 @@ const RETRY_DELAY_MS = 1500;
 
 const isBusyError = (error) => error?.status === 503 || error?.status === 429;
 
-// Used on every server that hasn't set its own with /ask-setup.
+// Used on every server that hasn't set its own with /setup ask.
 const DEFAULT_PERSONALITY = `Your personality is tsundere. You act a little put out at being asked and
 insist you're not helping because you care or anything, yet you always end up giving a
 complete, correct and genuinely useful answer, and now and then your warmer side slips out
@@ -75,9 +76,44 @@ const TEXT_APPLICATION_TYPES = new Set([
 // Discord often reports no content type (or a generic one) for source code,
 // so the extension is the fallback for deciding a file is plain text.
 const TEXT_EXTENSIONS = new Set([
-  "txt", "md", "csv", "tsv", "log", "json", "xml", "yaml", "yml", "toml", "ini", "env", "html", "css",
-  "js", "mjs", "cjs", "ts", "jsx", "tsx", "py", "lua", "luau", "java", "kt", "c", "h", "cpp", "hpp",
-  "cs", "go", "rs", "rb", "php", "sh", "ps1", "bat", "sql",
+  "txt",
+  "md",
+  "csv",
+  "tsv",
+  "log",
+  "json",
+  "xml",
+  "yaml",
+  "yml",
+  "toml",
+  "ini",
+  "env",
+  "html",
+  "css",
+  "js",
+  "mjs",
+  "cjs",
+  "ts",
+  "jsx",
+  "tsx",
+  "py",
+  "lua",
+  "luau",
+  "java",
+  "kt",
+  "c",
+  "h",
+  "cpp",
+  "hpp",
+  "cs",
+  "go",
+  "rs",
+  "rb",
+  "php",
+  "sh",
+  "ps1",
+  "bat",
+  "sql",
 ]);
 
 // Returns "media" (sent as inline binary), "text" (pasted into the prompt),
@@ -142,6 +178,7 @@ async function generate(contents, personality) {
 // person's answer. Keying per user keeps the "continuity within a channel"
 // behavior while keeping each person's context to themselves.
 const MAX_TURNS_PER_CONVERSATION = 10;
+const MAX_CONVERSATIONS = 500;
 const conversations = new Map(); // "channelId:userId" -> [{role, parts: [{text}]}, ...]
 
 function conversationKey(channelId, userId) {
@@ -149,42 +186,38 @@ function conversationKey(channelId, userId) {
 }
 
 function getHistory(key) {
-  if (!conversations.has(key)) {
-    conversations.set(key, []);
-  }
-  return conversations.get(key);
+  return conversations.get(key) ?? [];
 }
 
 // `role` is "user" or "model" (Gemini's name for the assistant turn).
 function pushToHistory(key, role, text) {
   const history = getHistory(key);
   history.push({ role, parts: [{ text }] });
-  // Keep only the last N turns so it doesn't grow indefinitely
-  while (history.length > MAX_TURNS_PER_CONVERSATION * 2) {
-    history.shift();
-  }
+  // Re-inserting moves it to the end, so the Map stays ordered by last use
+  // and the first key is the one to forget.
+  conversations.delete(key);
+  conversations.set(key, history.slice(-MAX_TURNS_PER_CONVERSATION * 2));
+  if (conversations.size > MAX_CONVERSATIONS) conversations.delete(conversations.keys().next().value);
 }
 
 // Discord limits messages to 2000 characters, so if the model's response is
 // longer, we split it into multiple messages.
-function splitMessage(text, maxLength = 1900) {
+export function splitMessage(text, maxLength = 1900) {
   const chunks = [];
   let remaining = text;
   while (remaining.length > maxLength) {
     let cutAt = remaining.lastIndexOf("\n", maxLength);
-    if (cutAt === -1) cutAt = maxLength;
+    // 0 would cut nothing off and loop forever.
+    if (cutAt <= 0) cutAt = maxLength;
     chunks.push(remaining.slice(0, cutAt));
-    remaining = remaining.slice(cutAt);
+    remaining = remaining.slice(cutAt).replace(/^\n+/, "");
   }
-  chunks.push(remaining);
+  if (remaining) chunks.push(remaining);
   return chunks;
 }
 
-export function registerAskHandler(client) {
-  client.on("interactionCreate", async (interaction) => {
-    if (!interaction.isChatInputCommand()) return;
-    if (interaction.commandName !== "ask") return;
-
+export function registerAskHandler() {
+  onCommand("ask", async (interaction) => {
     const userMessage = interaction.options.getString("message");
     const echo = sessionEcho(userMessage);
     if (echo) {
@@ -248,9 +281,11 @@ export function registerAskHandler(client) {
       pushToHistory(key, "model", replyText);
 
       const chunks = splitMessage(replyText);
-      await interaction.editReply(chunks[0]);
+      // The model's text must not be able to ping anyone.
+      const allowedMentions = { parse: [] };
+      await interaction.editReply({ content: chunks[0], allowedMentions });
       for (let i = 1; i < chunks.length; i++) {
-        await interaction.followUp(chunks[i]);
+        await interaction.followUp({ content: chunks[i], allowedMentions });
       }
     } catch (error) {
       console.error("Error calling the Gemini API:", error);
@@ -262,11 +297,8 @@ export function registerAskHandler(client) {
     }
   });
 
-  // --- /ask-setup ---
-  client.on("interactionCreate", async (interaction) => {
-    if (!interaction.isChatInputCommand()) return;
-    if (interaction.commandName !== "ask-setup") return;
-
+  // --- /setup ask ---
+  onCommand("setup ask", async (interaction) => {
     const personality = interaction.options.getString("personality")?.trim();
     const reset = interaction.options.getBoolean("reset") ?? false;
 
@@ -292,7 +324,7 @@ export function registerAskHandler(client) {
           : "This server uses the default personality. Set your own with the `personality` option."
       );
     } catch (error) {
-      console.error("Error in /ask-setup:", error);
+      console.error("Error in /setup ask:", error);
       await interaction.editReply("An error occurred saving the configuration.");
     }
   });

@@ -1,58 +1,40 @@
-// Static consistency check — no Discord connection and no npm packages
-// needed (doesn't import discord.js at all, just reads the .js files as
-// plain text). Confirms every top-level command defined in
-// src/commands/definitions.js has a matching handler somewhere under
-// src/handlers/.
-// Run with: node scripts/check-commands.js
-import { readFileSync, readdirSync } from "node:fs";
-import { join, dirname } from "node:path";
-import { fileURLToPath } from "node:url";
+// Checks the slash commands without connecting to Discord: every command has
+// a handler and every handler a command, and Discord's size limits hold.
+// Run with: npm run check-commands
+import { EventEmitter } from "node:events";
+import { allCommands } from "../src/commands/definitions.js";
+import { registerHandlers } from "../src/handlers/index.js";
+import { registeredCommands } from "../src/lib/router.js";
 
-const __dirname = dirname(fileURLToPath(import.meta.url));
-const ROOT_DIR = join(__dirname, "..");
-const DEFINITIONS_PATH = join(ROOT_DIR, "src", "commands", "definitions.js");
-const HANDLERS_DIR = join(ROOT_DIR, "src", "handlers");
+const SUBCOMMAND = 1;
+const MAX_COMMAND_SIZE = 8000;
 
-const commandsSource = readFileSync(DEFINITIONS_PATH, "utf-8");
+const defined = allCommands.flatMap(({ name, options = [] }) => {
+  const subcommands = options.filter((option) => option.type === SUBCOMMAND);
+  return subcommands.length ? subcommands.map((sub) => `${name} ${sub.name}`) : [name];
+});
 
-// Only grabs .setName("x") calls that immediately follow
-// "new SlashCommandBuilder()", so option names (which also use .setName)
-// aren't picked up.
-const commandNames = [];
-for (const block of commandsSource.split("new SlashCommandBuilder()").slice(1)) {
-  const match = block.match(/\.setName\("([^"]+)"\)/);
-  if (match) commandNames.push(match[1]);
+// Discord adds up every name, description and choice value in a command.
+function commandSize(node) {
+  const own = [node.name, node.description, typeof node.value === "string" ? node.value : ""];
+  const children = [...(node.options ?? []), ...(node.choices ?? [])];
+  return own.join("").length + children.reduce((total, child) => total + commandSize(child), 0);
 }
 
-console.log(`definitions.js defines ${commandNames.length} top-level command(s):\n`);
-commandNames.forEach((name) => console.log(`  /${name}`));
+registerHandlers(new EventEmitter().setMaxListeners(50));
+const handled = registeredCommands();
 
-const handlerFiles = readdirSync(HANDLERS_DIR)
-  .filter((f) => f.endsWith(".js"))
-  .map((f) => join(HANDLERS_DIR, f));
+const problems = [
+  ...defined.filter((name) => !handled.includes(name)).map((name) => `/${name} has no handler`),
+  ...handled.filter((name) => !defined.includes(name)).map((name) => `/${name} has a handler but isn't defined`),
+  ...allCommands
+    .filter((command) => commandSize(command) > MAX_COMMAND_SIZE)
+    .map((command) => `/${command.name} is over Discord's ${MAX_COMMAND_SIZE}-character limit`),
+];
 
-const combinedSource = handlerFiles.map((f) => readFileSync(f, "utf-8")).join("\n");
-
-console.log(`\nScanning for handlers in: ${handlerFiles.map((f) => "src/handlers/" + f.split("/").pop()).join(", ")}\n`);
-
-let allGood = true;
-for (const name of commandNames) {
-  // Handlers guard with either "=== name" (direct) or "!== name" (early
-  // return), or list the name inside an array.includes(...) check for
-  // grouped commands (e.g. moderation, autocomplete). Any of these counts.
-  const found =
-    combinedSource.includes(`interaction.commandName === "${name}"`) ||
-    combinedSource.includes(`interaction.commandName !== "${name}"`) ||
-    combinedSource.includes(`"${name}"`); // fallback: appears anywhere (e.g. inside an array)
-
-  console.log(`  /${name.padEnd(16)} ${found ? "✅ handler found" : "❌ NO HANDLER"}`);
-  if (!found) allGood = false;
-}
-
-console.log(
-  allGood
-    ? "\n✅ Every command in definitions.js has a matching handler."
-    : "\n❌ Some commands have no handler — they'll show up in Discord but fail when used."
-);
-
-if (!allGood) process.exitCode = 1;
+for (const command of allCommands) console.log(`  /${command.name.padEnd(14)} ${commandSize(command)} characters`);
+console.log(`\n${allCommands.length} commands, ${defined.length} including subcommands.`);
+for (const problem of problems) console.log(`❌ ${problem}`);
+if (!problems.length) console.log("✅ Every command has a handler.");
+// The handlers start timers that would keep this script running.
+process.exit(problems.length ? 1 : 0);

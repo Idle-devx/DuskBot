@@ -6,9 +6,10 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { DATA_DIR, MAX_INPUT_SIZE } from "../lib/constants.js";
 import { getAccessConfig } from "../lib/accessConfig.js";
+import { onAutocomplete, onCommand } from "../lib/router.js";
 
-// Default role name used for /code when a server hasn't set a custom
-// code_role via /access-setup. Adjust it if you want a different default.
+// Default role name used for /code get when a server hasn't set a custom
+// code_role via /setup access. Adjust it if you want a different default.
 const SCRIPTER_ROLE_NAME = "Scripter";
 
 // Base folder. Each guild gets its own subfolder so files, projects, and
@@ -28,7 +29,7 @@ async function ensureGuildCodeDir(guildId) {
 }
 
 // Admins/Mods can always save, plus any extra role a server configured via
-// /access-setup (save_code_roles). Also gates /delete-code.
+// /setup access (save_code_roles). Also gates /code delete.
 function canSaveCode(member, accessConfig = {}) {
   if (
     member.permissions.has(PermissionFlagsBits.ModerateMembers) ||
@@ -74,50 +75,42 @@ async function listFiles(guildId, project) {
 // a hidden stream instead of a normal file). Returns null if nothing usable
 // is left after stripping — callers must check for that instead of
 // silently writing into the guild's root code folder.
-function sanitizeName(name) {
+export function sanitizeName(name) {
   const cleaned = name
     .replace(/[\\/]/g, "-")
     .replace(/\.\./g, "-")
     .replace(/[:*?"<>|\x00-\x1f]/g, "-")
     .trim();
-  return cleaned.length > 0 ? cleaned : null;
+  // "." is the guild's own folder: deleting that "project" deletes them all.
+  return /[^.\s]/.test(cleaned) ? cleaned : null;
 }
 
-export function registerCodeStorageHandlers(client) {
-  // --- Autocomplete for /save-code, /delete-code, and /code ---
-  client.on("interactionCreate", async (interaction) => {
-    if (!interaction.isAutocomplete()) return;
-    if (!["save-code", "delete-code", "code"].includes(interaction.commandName)) return;
-
+export function registerCodeStorageHandlers() {
+  // --- Autocomplete for /code save, /code delete, and /code get ---
+  onAutocomplete(["code get", "code save", "code delete"], async (interaction) => {
     const focused = interaction.options.getFocused(true);
     const guildId = interaction.guild.id;
+    const isGet = interaction.options.getSubcommand() === "get";
+    const accessConfig = await getAccessConfig(guildId);
+    if (!(isGet ? canRetrieveCode : canSaveCode)(interaction.member, accessConfig)) return [];
 
-    try {
-      let options = [];
-
-      if (focused.name === "project") {
-        const projects = await listProjects(guildId);
-        options = projects.filter((p) => p.startsWith(focused.value)).slice(0, 25);
-      }
-
-      if (focused.name === "name" && ["code", "delete-code"].includes(interaction.commandName)) {
-        const project = interaction.options.getString("project") ?? "";
-        const files = await listFiles(guildId, project);
-        options = files.filter((a) => a.startsWith(focused.value)).slice(0, 25);
-      }
-
-      await interaction.respond(options.map((value) => ({ name: value, value })));
-    } catch (error) {
-      console.error("Error in code autocomplete:", error);
-      await interaction.respond([]);
+    let names = [];
+    if (focused.name === "project") {
+      names = await listProjects(guildId);
+    } else if (focused.name === "name") {
+      const project = sanitizeName(interaction.options.getString("project") ?? "");
+      if (project) names = await listFiles(guildId, project);
     }
+
+    const typed = focused.value.toLowerCase();
+    return names
+      .filter((name) => name.length <= 100 && name.toLowerCase().includes(typed))
+      .slice(0, 25)
+      .map((name) => ({ name, value: name }));
   });
 
-  // --- /save-code ---
-  client.on("interactionCreate", async (interaction) => {
-    if (!interaction.isChatInputCommand()) return;
-    if (interaction.commandName !== "save-code") return;
-
+  // --- /code save ---
+  onCommand("code save", async (interaction) => {
     const accessConfig = await getAccessConfig(interaction.guild.id);
     if (!canSaveCode(interaction.member, accessConfig)) {
       await interaction.reply({ content: "You don't have permission to save code.", flags: MessageFlags.Ephemeral });
@@ -167,6 +160,7 @@ export function registerCodeStorageHandlers(client) {
 
       if (file) {
         const response = await fetch(file.url);
+        if (!response.ok) throw new Error(`Failed to download attachment: HTTP ${response.status}`);
         const buffer = Buffer.from(await response.arrayBuffer());
         await writeFile(filePath, buffer);
       } else {
@@ -180,11 +174,8 @@ export function registerCodeStorageHandlers(client) {
     }
   });
 
-  // --- /delete-code ---
-  client.on("interactionCreate", async (interaction) => {
-    if (!interaction.isChatInputCommand()) return;
-    if (interaction.commandName !== "delete-code") return;
-
+  // --- /code delete ---
+  onCommand("code delete", async (interaction) => {
     const accessConfig = await getAccessConfig(interaction.guild.id);
     if (!canSaveCode(interaction.member, accessConfig)) {
       await interaction.reply({ content: "You don't have permission to delete code.", flags: MessageFlags.Ephemeral });
@@ -238,11 +229,8 @@ export function registerCodeStorageHandlers(client) {
     }
   });
 
-  // --- /code ---
-  client.on("interactionCreate", async (interaction) => {
-    if (!interaction.isChatInputCommand()) return;
-    if (interaction.commandName !== "code") return;
-
+  // --- /code get ---
+  onCommand("code get", async (interaction) => {
     const accessConfig = await getAccessConfig(interaction.guild.id);
     if (!canRetrieveCode(interaction.member, accessConfig)) {
       const roleHint = accessConfig.codeRoleIds?.length

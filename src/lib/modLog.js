@@ -1,5 +1,5 @@
 // Shared mod-log sender: posts a styled embed to whatever channel a guild
-// configured via /modlogs-setup. Used by both moderation.js (ban/kick/
+// configured via /setup modlogs. Used by both moderation.js (ban/kick/
 // softban/mute/unmute/unban) and warnings.js (warn), so every one of these
 // actions ends up in the same audit-log channel regardless of which handler
 // file it's implemented in.
@@ -25,7 +25,7 @@ export async function setModLogConfig(guildId, partial) {
 }
 
 // Sends the log embed to the guild's configured mod-log channel, if any.
-// Silently does nothing if /modlogs-setup hasn't been run for this guild.
+// Silently does nothing if /setup modlogs hasn't been run for this guild.
 export async function sendModLog(command, targetUser, guild, reason, executor, extra = {}) {
   const logConfig = await getModLogConfig(guild.id);
   if (!logConfig?.logChannelId) return;

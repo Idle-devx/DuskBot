@@ -1,20 +1,8 @@
 import { Client, GatewayIntentBits, Partials, Events } from "discord.js";
 import "dotenv/config";
 
-import { registerAskHandler } from "./handlers/ask.js";
-import { registerGifHandler } from "./handlers/gif.js";
-import { registerGifReplyHandler } from "./handlers/gifReplies.js";
-import { registerModerationHandlers } from "./handlers/moderation.js";
-import { registerForumHandler } from "./handlers/forum.js";
-import { registerCodeStorageHandlers } from "./handlers/codeStorage.js";
-import { registerTicketHandlers } from "./handlers/tickets.js";
-import { registerVerifyHandlers } from "./handlers/verify.js";
-import { registerAntiRaidHandlers } from "./handlers/antiraid.js";
-import { registerReactionRoleHandlers } from "./handlers/reactionRoles.js";
-import { registerVoiceCreateHandlers } from "./handlers/voiceCreate.js";
-import { registerWarningHandlers } from "./handlers/warnings.js";
-import { registerInfoHandlers } from "./handlers/info.js";
-import { registerModUpdateHandlers } from "./handlers/modUpdates.js";
+import { registerHandlers } from "./handlers/index.js";
+import { startRouter } from "./lib/router.js";
 import { ensureSession } from "./lib/session.js";
 
 const client = new Client({
@@ -42,37 +30,25 @@ const client = new Client({
   // silently drops messageReactionAdd/Remove events for anything uncached
   // instead of emitting a partial event we can still read the IDs off of.
   partials: [Partials.Message, Partials.Reaction, Partials.User],
+  // Messages that should ping a role say so themselves.
+  allowedMentions: { parse: ["users"], repliedUser: true },
 });
 
-// Every feature module registers its own "interactionCreate" (and, for a
-// few, "messageCreate"/"guildMemberAdd"/etc.) listener by design — that's
-// what keeps each feature self-contained in its own file instead of one
-// giant dispatcher. With 14 handler modules that adds up to more than
-// Node's default limit of 10 listeners per event, which logs a
-// MaxListenersExceededWarning even though nothing is actually leaking
-// (these are permanent listeners added once at startup, never repeatedly).
-// Raise the limit instead of silencing the warning outright, so a real
-// leak introduced later would still get flagged.
-client.setMaxListeners(30);
+// Without these, one failed request in a background task stops the whole bot.
+client.on(Events.Error, (error) => console.error("Discord client error:", error));
+process.on("unhandledRejection", (error) => console.error("Unhandled rejection:", error));
 
-registerAskHandler(client);
-registerGifHandler(client);
-registerGifReplyHandler(client);
-registerModerationHandlers(client);
-registerForumHandler(client);
-registerCodeStorageHandlers(client);
-registerTicketHandlers(client);
-registerVerifyHandlers(client);
-registerAntiRaidHandlers(client);
-registerReactionRoleHandlers(client);
-registerVoiceCreateHandlers(client);
-registerWarningHandlers(client);
-registerInfoHandlers(client);
-registerModUpdateHandlers(client);
+// Each feature registers its own commands (onCommand, see lib/router.js) and
+// whatever other events it needs.
+registerHandlers(client);
 
 client.once(Events.ClientReady, () => {
   console.log(`Bot logged in as ${client.user.tag}`);
 });
 
 ensureSession();
-client.login(process.env.DISCORD_TOKEN);
+startRouter(client);
+client.login(process.env.DISCORD_TOKEN).catch((error) => {
+  console.error("Could not log in to Discord:", error.message);
+  process.exit(1);
+});

@@ -114,15 +114,7 @@ function buildEmbedBase(command, reason, executor, extra, title, description, th
 // DM card: generic title ("You were banned"), server icon.
 export function buildModEmbed(command, guild, reason, executor, extra = {}) {
   const config = DM_EMBED_CONFIG[command];
-  return buildEmbedBase(
-    command,
-    reason,
-    executor,
-    extra,
-    config.title,
-    `In **${guild.name}**`,
-    guild.iconURL()
-  );
+  return buildEmbedBase(command, reason, executor, extra, config.title, `In **${guild.name}**`, guild.iconURL());
 }
 
 // Card for the channel where the command was run: short title ("🧹 Softban")
@@ -147,17 +139,15 @@ export function buildChannelModEmbed(command, targetUser, guild, reason, executo
 // if the user has DMs closed or doesn't share a server with the bot — that
 // is not a critical error, they just don't get notified.
 //
-// IMPORTANT: call this AFTER the moderation action has actually succeeded,
-// not before. An earlier version of this bot sent the DM first, which meant
-// a user could get a "you were banned" DM even when the ban itself later
-// failed (e.g. the bot's role sits below theirs) — a false notification
-// with nothing to back it up.
+// Returns the sent message (or null), so a caller that has to notify before
+// acting can delete it if the action then fails.
 export async function notifyUserByDM(command, targetUser, guild, reason, executor, extra = {}) {
   const embed = buildModEmbed(command, guild, reason, executor, extra);
 
   try {
-    await targetUser.send({ embeds: [embed] });
+    return await targetUser.send({ embeds: [embed] });
   } catch (error) {
     console.log(`Could not DM ${targetUser.tag}: ${error.message}`);
+    return null;
   }
 }
