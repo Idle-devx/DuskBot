@@ -3,7 +3,7 @@
 // character limit. /setup ask lets each server replace the bot's default
 // personality with its own.
 import { MessageFlags } from "discord.js";
-import { GoogleGenAI } from "@google/genai";
+import { GoogleGenAI, ThinkingLevel } from "@google/genai";
 import { join } from "node:path";
 import { DATA_DIR } from "../lib/constants.js";
 import { getGuildValue, setGuildValue } from "../lib/jsonStore.js";
@@ -16,7 +16,7 @@ const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
 
 // Tried in order: Google's free tier regularly answers 503 ("high demand")
 // or 429 (quota) for one model while another is fine.
-const MODELS = ["gemini-3.8-flash", "gemini-3.7-flash"];
+const MODELS = ["gemini-4-hydrogen", "gemini-3.8-flash"];
 const RETRY_DELAY_MS = 1500;
 
 const isBusyError = (error) => error?.status === 503 || error?.status === 429;
@@ -47,9 +47,16 @@ Reply in the same language the person writes in. You're talking in a Discord cha
 answers reasonably short unless the question needs detail.`;
 }
 
-// Gemini's thinking tokens count against this budget too, so it's set
-// higher than the visible answer length we actually want.
-const MAX_OUTPUT_TOKENS = 2048;
+// Gemini's thinking tokens count against this budget too, so it's set much
+// higher than the visible answer length we actually want: running out while
+// thinking leaves no answer at all. Hydrogen thinks at "high" unless told
+// otherwise, which is slow and costly for a chat.
+const MAX_OUTPUT_TOKENS = 8192;
+const THINKING_LEVEL = ThinkingLevel.LOW;
+
+// That budget allows very long answers, so this keeps one from flooding the
+// channel (about five Discord messages).
+const MAX_ANSWER_LENGTH = 9000;
 
 // Attachments are sent inline (base64) in the request, which Gemini caps at
 // 20 MB total; base64 adds ~33%, so 10 MB of raw file leaves headroom.
@@ -151,6 +158,7 @@ async function generate(contents, personality) {
           contents,
           config: {
             maxOutputTokens: MAX_OUTPUT_TOKENS,
+            thinkingConfig: { thinkingLevel: THINKING_LEVEL },
             systemInstruction: buildSystemInstruction(model, personality),
           },
         });
@@ -269,11 +277,13 @@ export function registerAskHandler() {
 
       // Empty when the safety filters block the answer or the token budget
       // ran out before any visible text was produced.
-      const replyText = response.text?.trim();
+      let replyText = response.text?.trim();
       if (!replyText) {
         await interaction.editReply("The model didn't return an answer for that. Try rephrasing it.");
         return;
       }
+
+      if (replyText.length > MAX_ANSWER_LENGTH) replyText = `${replyText.slice(0, MAX_ANSWER_LENGTH)}…`;
 
       // The file itself isn't kept in history (it would be re-uploaded on
       // every later turn); follow-ups rely on the model's answer about it.
