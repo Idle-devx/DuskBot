@@ -610,4 +610,17 @@ export const allCommands = [
     .setName("modupdates-check")
     .setDescription("Checks the watched Nexus mods for new versions right now")
     .setDefaultMemberPermissions(PermissionFlagsBits.Administrator),
+  new SlashCommandBuilder()
+    .setName("modreleases-setup")
+    .setDescription("Sets the channel where brand new Nexus mods you publish are announced with @everyone")
+    .addChannelOption((option) =>
+      option
+        .setName("channel")
+        .setDescription("Channel to post the announcements in")
+        .addChannelTypes(ChannelType.GuildText, ChannelType.GuildAnnouncement)
+    )
+    .addBooleanOption((option) =>
+      option.setName("disable").setDescription("Turn the new mod announcements off")
+    )
+    .setDefaultMemberPermissions(PermissionFlagsBits.Administrator),
 ].map((command) => command.toJSON());

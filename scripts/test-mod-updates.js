@@ -8,6 +8,10 @@ import {
   modPageUrl,
   pickChangelog,
   findUpdates,
+  latestVersion,
+  toPublishedMods,
+  findNewReleases,
+  buildReleaseEmbed,
   buildUpdateEmbed,
   explainNexusError,
 } from "../src/handlers/modUpdates.js";
@@ -24,8 +28,16 @@ async function check(name, fn) {
   }
 }
 
-function fakeNexus(mods, changelogs = {}, calls = []) {
+// `files` answers the file-list call per mod key; a mod missing from it has
+// no files, so its page version counts. File-list calls are not recorded in
+// `calls`, which tracks page and changelog lookups.
+function fakeNexus(mods, changelogs = {}, calls = [], files = {}) {
   return {
+    getFiles: async (mod) => {
+      const answer = files[`${mod.domain}/${mod.id}`];
+      if (answer instanceof Error) throw answer;
+      return answer ?? { files: [] };
+    },
     getMod: async (mod) => {
       calls.push(`mod ${mod.domain}/${mod.id}`);
       const answer = mods[`${mod.domain}/${mod.id}`];
@@ -208,6 +220,99 @@ await check("the card falls back to the mod's summary when there is no changelog
   }).toJSON();
   assert.equal(embed.description, "A cheat menu\nfor PEAK");
   assert.equal(embed.author, undefined);
+});
+
+const file = (version, uploaded_timestamp, category_name = "MAIN") => ({ version, uploaded_timestamp, category_name });
+
+await check("version: the newest main file wins over the page", () => {
+  const files = { files: [file("1.1.1", 100), file("1.2.0", 300), file("1.9.9", 400, "OLD_VERSION"), file("1.0", 50)] };
+  assert.equal(latestVersion({ version: "1.1.1" }, files), "1.2.0");
+});
+
+await check("version: the page counts when there is no main file with a version", () => {
+  assert.equal(latestVersion({ version: " 1.1.1 " }, { files: [] }), "1.1.1");
+  assert.equal(latestVersion({ version: "1.1.1" }, { files: [file("", 500), file("2.0", 600, "ARCHIVED")] }), "1.1.1");
+  assert.equal(latestVersion({ version: "1.1.1" }, null), "1.1.1");
+});
+
+await check("a new main file is announced even when the page still shows the old version", async () => {
+  const mods = { "peak/237": { domain: "peak", id: 237, name: "SUMMIT", version: "1.1.1" } };
+  const nexus = fakeNexus(
+    { "peak/237": { name: "SUMMIT", version: "1.1.1" } },
+    { "peak/237": { "1.1.1": ["old"], "1.2.0": ["New map"] } },
+    [],
+    { "peak/237": { files: [file("1.1.1", 100), file("1.2.0", 200)] } }
+  );
+  const { updates, patches } = await findUpdates(mods, nexus);
+  assert.equal(updates.length, 1);
+  assert.equal(updates[0].info.version, "1.2.0");
+  assert.equal(updates[0].changelog, "- New map");
+  assert.equal(patches["peak/237"].version, "1.2.0");
+  assert.equal(buildUpdateEmbed(updates[0]).toJSON().title, "SUMMIT 1.2.0");
+});
+
+await check("catching the page up to the file announces nothing", async () => {
+  const mods = { "peak/237": { domain: "peak", id: 237, name: "SUMMIT", version: "1.2.0" } };
+  const nexus = fakeNexus({ "peak/237": { name: "SUMMIT", version: "1.2.0" } }, {}, [], { "peak/237": { files: [file("1.2.0", 200)] } });
+  const { updates } = await findUpdates(mods, nexus);
+  assert.equal(updates.length, 0);
+});
+
+await check("file list failing skips the mod instead of going back to the page version", async () => {
+  const mods = { "peak/237": { domain: "peak", id: 237, name: "SUMMIT", version: "1.2.0" } };
+  const nexus = fakeNexus({ "peak/237": { name: "SUMMIT", version: "1.1.1" } }, {}, [], { "peak/237": new Error("socket hang up") });
+  const { updates, patches } = await findUpdates(mods, nexus);
+  assert.equal(updates.length, 0);
+  assert.equal(patches["peak/237"].version, undefined);
+  assert.match(patches["peak/237"].lastError, /socket hang up/);
+});
+
+await check("releases: reads Nexus's mod list and keeps only public mods", () => {
+  const mods = toPublishedMods({
+    mods: {
+      nodes: [
+        { modId: 237, name: "SUMMIT", version: "1.2.0", status: "published", summary: "Hi", pictureUrl: "https://example.com/p.png", game: { domainName: "PEAK", name: "Peak" } },
+        { modId: 999, name: "Draft", version: "0.1", status: "hidden", game: { domainName: "peak", name: "Peak" } },
+        { modId: 5, name: "Broken", status: "published", game: null },
+      ],
+    },
+  });
+  assert.equal(mods.length, 1);
+  assert.deepEqual(
+    { key: mods[0].key, name: mods[0].name, version: mods[0].version, gameName: mods[0].gameName },
+    { key: "peak/237", name: "SUMMIT", version: "1.2.0", gameName: "Peak" }
+  );
+  assert.deepEqual(toPublishedMods(null), []);
+});
+
+await check("releases: only mods not seen before are new", () => {
+  const published = [{ key: "peak/237" }, { key: "peak/300" }, { key: "balatro/966" }];
+  assert.deepEqual(findNewReleases(["peak/237", "balatro/966"], published).map((m) => m.key), ["peak/300"]);
+  assert.deepEqual(findNewReleases(["peak/237", "peak/300", "balatro/966"], published), []);
+});
+
+await check("releases: a server that was never set up announces nothing old", () => {
+  assert.deepEqual(findNewReleases(undefined, [{ key: "peak/237" }]), []);
+});
+
+await check("releases: the card has the name, game, version, picture and link", () => {
+  const embed = buildReleaseEmbed({
+    domain: "peak",
+    id: 300,
+    name: "Climb Kit",
+    version: "1.0.0",
+    gameName: "Peak",
+    summary: "Ropes<br />and more",
+    pictureUrl: "https://example.com/c.png",
+  }).toJSON();
+  assert.equal(embed.title, "Climb Kit");
+  assert.equal(embed.url, "https://www.nexusmods.com/peak/mods/300");
+  assert.equal(embed.description, "Ropes\nand more");
+  assert.equal(embed.image.url, "https://example.com/c.png");
+  const fields = Object.fromEntries(embed.fields.map((f) => [f.name, f.value]));
+  assert.equal(fields.Game, "Peak");
+  assert.equal(fields.Version, "1.0.0");
+  assert.match(fields["Get it"], /mods\/300\?tab=files/);
 });
 
 await check("error messages are plain about what went wrong", () => {
