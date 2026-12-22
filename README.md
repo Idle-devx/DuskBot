@@ -235,7 +235,7 @@ How it works for users:
 
 Only the ticket opener, any of the configured support roles, and members with Administrator/Manage Channels can close a ticket (via button or `/close`).
 
-**Inactivity alert and auto-close:** a background check runs every 5 minutes. If a ticket has been open longer than `alert_hours` (default 3) without being closed, the bot posts a one-time reminder in the channel (pinging the support role, if set). If a ticket goes `inactivity_hours` (default 24) with **zero messages** from anyone, it closes automatically the same way the button does (transcript + log + delete) — the inactivity timer resets on every new message in the channel. Open-ticket tracking is stored in `data/tickets-state.json`, and it's only cleared once the channel has actually been deleted — so a bot restart mid-close never leaves an orphaned, untracked ticket channel behind.
+**Inactivity alert and auto-close:** a background check runs every 5 minutes. If a ticket has been open longer than `alert_hours` (default 3) without being closed, the bot posts a one-time reminder in the channel (pinging the support role, if set). If a ticket goes `inactivity_hours` (default 24) with **zero messages** from anyone, it closes automatically the same way the button does (transcript + log + delete) — the inactivity timer resets on every new message in the channel or its threads, and the bot checks the last message with Discord before closing, so messages sent while it was offline count too. Open-ticket tracking is stored in `data/tickets-state.json`, and it's only cleared once the channel has actually been deleted — so a bot restart mid-close never leaves an orphaned, untracked ticket channel behind.
 
 All of this logic lives in `src/handlers/tickets.js`.
 

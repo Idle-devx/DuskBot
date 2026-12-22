@@ -5,6 +5,7 @@ import { execFileSync } from "node:child_process";
 import { mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { SnowflakeUtil } from "discord.js";
 import ffmpegPath from "ffmpeg-static";
 import { splitMessage } from "../src/handlers/ask.js";
 import { sanitizeName } from "../src/handlers/codeStorage.js";
@@ -13,6 +14,7 @@ import { buildGifMessage, createGifSource } from "../src/handlers/gifReplies.js"
 import { listRoles } from "../src/handlers/info.js";
 import { whyNotAllowed } from "../src/handlers/moderation.js";
 import { describeCheck } from "../src/handlers/modUpdates.js";
+import { lastMessageAt } from "../src/handlers/tickets.js";
 import { fetchOrNull } from "../src/lib/discord.js";
 import { readJSON, updateJSON } from "../src/lib/jsonStore.js";
 import { dispatch, onAutocomplete, onCommand, onComponent } from "../src/lib/router.js";
@@ -199,6 +201,19 @@ await check("/modupdates check: an update that couldn't be posted isn't 'nothing
   assert.match(describeCheck({ ...base, failed: 1 }), /couldn't post in <#9>/);
   assert.match(describeCheck(base), /nothing new[\s\S]*Summit — 1\.0/);
   assert.match(describeCheck({ ...base, posted: 2 }), /Posted 2 updates/);
+});
+
+// --- tickets
+await check("tickets: activity comes from Discord, threads included", async () => {
+  const idAt = (time) => SnowflakeUtil.generate({ timestamp: time }).toString();
+  const channel = (own, ...threads) => ({
+    lastMessageId: own && idAt(own),
+    threads: { fetchActive: async () => ({ threads: threads.map((time) => ({ lastMessageId: time && idAt(time) })) }) },
+  });
+  const [old, recent] = [1_790_000_000_000, 1_790_000_900_000];
+  assert.equal(await lastMessageAt(channel(recent)), recent);
+  assert.equal(await lastMessageAt(channel(old, null, recent)), recent);
+  assert.equal(await lastMessageAt(channel(null)), 0);
 });
 
 // --- router

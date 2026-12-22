@@ -14,6 +14,7 @@ import {
   PermissionFlagsBits,
   Events,
   MessageFlags,
+  SnowflakeUtil,
 } from "discord.js";
 import { join } from "node:path";
 import { DATA_DIR } from "../lib/constants.js";
@@ -257,6 +258,15 @@ async function closeTicketChannel(channel, closedByText) {
   }
 }
 
+// When the last message was sent in a ticket or any of its threads, according
+// to Discord. The saved lastActivityAt misses whatever was written while the
+// bot was offline, so it can't be trusted on its own to delete a channel.
+export async function lastMessageAt(channel) {
+  const { threads } = await channel.threads.fetchActive();
+  const ids = [channel.lastMessageId, ...threads.map((thread) => thread.lastMessageId)].filter(Boolean);
+  return Math.max(0, ...ids.map((id) => SnowflakeUtil.timestampFrom(id)));
+}
+
 // Background job: checks every ticket being tracked and sends the inactivity
 // alert or auto-closes it once the configured thresholds are reached.
 function startBackgroundChecker(client) {
@@ -269,7 +279,7 @@ function startBackgroundChecker(client) {
 
     for (const [channelId, ticket] of Object.entries(state)) {
       try {
-        const channel = await fetchOrNull(client.channels.fetch(channelId));
+        const channel = await fetchOrNull(client.channels.fetch(channelId, { force: true }));
         if (!channel) {
           // Channel no longer exists (deleted manually) — stop tracking it.
           await removeTicketState(channelId);
@@ -282,11 +292,17 @@ function startBackgroundChecker(client) {
         const inactivityHours = guildConfig?.inactivityHours ?? DEFAULT_INACTIVITY_HOURS;
 
         const hoursSinceOpen = (now - ticket.openedAt) / 3600000;
-        const hoursSinceActivity = (now - ticket.lastActivityAt) / 3600000;
+        const isInactive = (since) => (Date.now() - since) / 3600000 >= inactivityHours;
 
         // Auto-close first: if it's been inactive long enough, no need to
         // also send the alert.
-        if (hoursSinceActivity >= inactivityHours) {
+        if (isInactive(ticket.lastActivityAt)) {
+          // If Discord can't be asked this throws, and the ticket stays open.
+          const latest = await lastMessageAt(channel);
+          if (!isInactive(latest)) {
+            await setTicketState(channelId, { lastActivityAt: latest });
+            continue;
+          }
           await channel.send(
             `⏰ This ticket has had no activity for over ${inactivityHours} hour(s) and will be closed automatically.`
           );
@@ -319,8 +335,9 @@ export function registerTicketHandlers(client) {
   // any of the guild's non-ticket channels never touches the JSON store.
   client.on("messageCreate", async (message) => {
     if (!message.guild) return;
-    if (!openTicketChannelIds.has(message.channel.id)) return;
-    await setTicketState(message.channel.id, { lastActivityAt: Date.now() }).catch((error) =>
+    const ticketId = message.channel.isThread() ? message.channel.parentId : message.channel.id;
+    if (!openTicketChannelIds.has(ticketId)) return;
+    await setTicketState(ticketId, { lastActivityAt: Date.now() }).catch((error) =>
       console.error("Error saving ticket activity:", error)
     );
   });
