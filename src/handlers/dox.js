@@ -112,13 +112,14 @@ export function registerDoxHandler() {
     const target = interaction.options.getMember("user") ?? user;
     const profile = buildFakeProfile();
     const allowedMentions = { parse: [] };
+    const progress = [];
 
     busyChannels.add(interaction.channelId);
     try {
       await interaction.reply({ content: `🔍 Searching for <@${user.id}>...`, allowedMentions });
       for (const content of buildProgress(profile)) {
         await sleep(between(MIN_STEP_MS, MAX_STEP_MS));
-        await interaction.followUp({ content, allowedMentions });
+        progress.push(await interaction.followUp({ content, allowedMentions }));
       }
       await sleep(between(MIN_STEP_MS, MAX_STEP_MS));
       const embed = buildDoxEmbed(profile, {
@@ -126,11 +127,13 @@ export function registerDoxHandler() {
         name: target.displayName,
         avatarUrl: target.displayAvatarURL({ size: 512 }),
       });
-      await interaction.followUp({ embeds: [embed], allowedMentions });
+      // The first message becomes the embed; the rest are deleted below.
+      await interaction.editReply({ content: "", embeds: [embed], allowedMentions });
     } catch (error) {
-      // The channel was deleted halfway: nowhere left to post.
+      // The channel or the first message was deleted halfway.
       if (!isGone(error)) throw error;
     } finally {
+      await Promise.allSettled(progress.map((message) => interaction.deleteReply(message)));
       busyChannels.delete(interaction.channelId);
     }
   });
