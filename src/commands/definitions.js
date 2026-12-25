@@ -44,6 +44,11 @@ export const allCommands = [
     )
     .setContexts(InteractionContextType.Guild, InteractionContextType.BotDM),
   new SlashCommandBuilder()
+    .setName("dox")
+    .setDescription("Finds out everything about someone 👀")
+    .addUserOption((option) => option.setName("user").setDescription("Who to look into").setRequired(true))
+    .setContexts(InteractionContextType.Guild),
+  new SlashCommandBuilder()
     .setName("info")
     .setDescription("Looks up a member, this server, or an avatar")
     .addSubcommand((sub) =>

@@ -19,6 +19,7 @@ discord-bot/
 │   │   ├── moderation.js     # /mod ban /mod kick /mod softban /mod mute /mod unmute /mod unban /mod purge, /setup modlogs, /setup access
 │   │   ├── warnings.js       # /mod warn /mod warnings /mod clearwarnings
 │   │   ├── info.js           # /info user /info server /info avatar
+│   │   ├── dox.js            # /dox, a prank with made-up data
 │   │   ├── codeStorage.js    # /code save /code delete /code get
 │   │   ├── tickets.js        # /setup tickets, /close, ticket panel + auto-close
 │   │   ├── verify.js         # /setup verify, /setup welcome, auto-kick unverified members
@@ -100,7 +101,7 @@ Every feature module under `src/handlers/` follows the same shape: it owns its o
 
 ## Usage
 
-The bot has 10 commands: `/ask`, `/gif`, `/info`, `/mod`, `/code`, `/close`, `/forum`, `/reactionrole`, `/modupdates` and `/setup`. Most of them group several actions, e.g. `/mod ban` or `/setup tickets`. If you used the bot before they were grouped:
+The bot has 11 commands: `/ask`, `/gif`, `/info`, `/dox`, `/mod`, `/code`, `/close`, `/forum`, `/reactionrole`, `/modupdates` and `/setup`. Most of them group several actions, e.g. `/mod ban` or `/setup tickets`. If you used the bot before they were grouped:
 
 | Before | Now |
 | --- | --- |
@@ -206,6 +207,10 @@ Deletes the given number of recent messages in the channel the command is run in
 - `/info avatar user:[optional, default yourself]` — posts a user's avatar at full size.
 
 No permissions required — anyone can look up anyone else's public info, same as opening their profile in Discord. All of this logic lives in `src/handlers/info.js`.
+
+### Fake dox
+
+`/dox user:[user]` — a prank: "finds" the user's name, address, card number and so on, line by line. It's all made up at random from values that can't belong to a real person (555 phone numbers, reserved IPs, invalid card numbers), and nothing is looked up. The message doesn't say it's a joke. All of this logic lives in `src/handlers/dox.js`.
 
 ### Forum posts
 

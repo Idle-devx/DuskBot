@@ -9,6 +9,7 @@ import { SnowflakeUtil } from "discord.js";
 import ffmpegPath from "ffmpeg-static";
 import { splitMessage } from "../src/handlers/ask.js";
 import { sanitizeName } from "../src/handlers/codeStorage.js";
+import { buildFakeProfile, fakeCardNumber, passesLuhn, renderDox } from "../src/handlers/dox.js";
 import { convertToGif } from "../src/handlers/gif.js";
 import { buildGifMessage, createGifSource } from "../src/handlers/gifReplies.js";
 import { listRoles } from "../src/handlers/info.js";
@@ -201,6 +202,21 @@ await check("/modupdates check: an update that couldn't be posted isn't 'nothing
   assert.match(describeCheck({ ...base, failed: 1 }), /couldn't post in <#9>/);
   assert.match(describeCheck(base), /nothing new[\s\S]*Summit — 1\.0/);
   assert.match(describeCheck({ ...base, posted: 2 }), /Posted 2 updates/);
+});
+
+// --- /dox
+await check("/dox: the data can't belong to anyone, and the message fits", () => {
+  assert.ok(passesLuhn("4111111111111111"));
+  for (let i = 0; i < 500; i++) {
+    assert.ok(!passesLuhn(fakeCardNumber().replaceAll(" ", "")));
+    const profile = buildFakeProfile();
+    const data = Object.fromEntries(profile);
+    assert.match(data.IP, /^(192\.0\.2|198\.51\.100|203\.0\.113)\.\d+$/);
+    assert.match(data.Phone, /555-01\d\d$/);
+    assert.match(data.Email, /@example\.com$/);
+    assert.ok(renderDox("x".repeat(32), profile, profile.length).length < 2000);
+  }
+  assert.equal(renderDox("a```b", buildFakeProfile(), 0).split("```").length, 3);
 });
 
 // --- tickets

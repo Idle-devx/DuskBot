@@ -11,6 +11,7 @@ import { registerReactionRoleHandlers } from "./reactionRoles.js";
 import { registerVoiceCreateHandlers } from "./voiceCreate.js";
 import { registerWarningHandlers } from "./warnings.js";
 import { registerInfoHandlers } from "./info.js";
+import { registerDoxHandler } from "./dox.js";
 import { registerModUpdateHandlers } from "./modUpdates.js";
 
 export function registerHandlers(client) {
@@ -27,5 +28,6 @@ export function registerHandlers(client) {
   registerReactionRoleHandlers(client);
   registerVoiceCreateHandlers(client);
   registerInfoHandlers();
+  registerDoxHandler();
   registerModUpdateHandlers(client);
 }
