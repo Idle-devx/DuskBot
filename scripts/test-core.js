@@ -213,7 +213,9 @@ await check("/dox: the data can't belong to anyone, and the message fits", () =>
     const data = Object.fromEntries(profile);
     assert.match(data.IP, /^(192\.0\.2|198\.51\.100|203\.0\.113)\.\d+$/);
     assert.match(data.Phone, /555-01\d\d$/);
-    assert.match(data.Email, /@example\.com$/);
+    assert.match(data.Email, /^..\*{7}\d\d@/);
+    assert.match(data.Address, /^\d\d\*\* /);
+    assert.match(data.Password, /\*{6}/);
     assert.ok(renderDox("x".repeat(32), profile, profile.length).length < 2000);
   }
   assert.equal(renderDox("a```b", buildFakeProfile(), 0).split("```").length, 3);

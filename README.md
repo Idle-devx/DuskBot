@@ -210,7 +210,7 @@ No permissions required — anyone can look up anyone else's public info, same a
 
 ### Fake dox
 
-`/dox user:[user]` — a prank: "finds" the user's name, address, card number and so on, line by line. It's all made up at random from values that can't belong to a real person (555 phone numbers, reserved IPs, invalid card numbers), and nothing is looked up. The message doesn't say it's a joke. All of this logic lives in `src/handlers/dox.js`.
+`/dox user:[user]` — a prank: "finds" the user's name, address, card number and so on, line by line. It's all made up at random from values that can't belong to a real person (555 phone numbers, reserved IPs, invalid card numbers, partly hidden address, email and password), and nothing is looked up. The message doesn't say it's a joke. All of this logic lives in `src/handlers/dox.js`.
 
 ### Forum posts
 
