@@ -1,4 +1,4 @@
-// /dox: a prank. "Finds" someone's personal data and reveals it line by line.
+// /dox: a prank. "Finds" someone's personal data and reveals it bit by bit.
 // Nothing is looked up and nothing about the target is used except their
 // display name. It should look believable, but no value may point to a real
 // person: phone numbers are 555-01xx (never assigned), IPs come from the ranges
@@ -6,13 +6,13 @@
 // house number, email and password are partly hidden.
 // Keep it that way when adding more.
 import { setTimeout as sleep } from "node:timers/promises";
-import { MessageFlags } from "discord.js";
+import { EmbedBuilder, MessageFlags } from "discord.js";
 import { isGone } from "../lib/discord.js";
 import { onCommand } from "../lib/router.js";
 
 // Uneven pauses look more like a real search.
-const MIN_STEP_MS = 1100;
-const MAX_STEP_MS = 2600;
+const MIN_STEP_MS = 1500;
+const MAX_STEP_MS = 3000;
 
 const pick = (list) => list[Math.floor(Math.random() * list.length)];
 const between = (min, max) => min + Math.floor(Math.random() * (max - min + 1));
@@ -67,23 +67,34 @@ export function buildFakeProfile() {
   ];
 }
 
-// The message after `shown` lines have been revealed.
-export function renderDox(target, profile, shown) {
-  const filled = Math.round((shown / profile.length) * 10);
-  const lines = profile.slice(0, shown).map(([label, value]) => `${`${label}:`.padEnd(13)}${value}`);
-  const status = shown < profile.length ? `Searching ${profile[shown][0].toLowerCase()}...` : "Done.";
-  return [
-    "```",
-    `> dox ${target.replaceAll("`", "'")}`,
-    `[${"█".repeat(filled)}${"░".repeat(10 - filled)}] ${Math.round((shown / profile.length) * 100)}%`,
-    "",
-    ...lines,
-    status,
-    "```",
-  ].join("\n");
+// What the bot says along the way: the text, and the values it "found".
+const STEPS = [
+  ["🌐 Got the connection", ["IP", "Provider", "Device"]],
+  ["👤 Found a name", ["Name", "Age"]],
+  ["📍 Found the location", ["Address", "Phone"]],
+  ["🔑 Got into an account", ["Email", "Password"]],
+  ["💳 Found a card", ["Card"]],
+];
+
+// Values go in backticks: their asterisks would turn into bold text otherwise.
+const code = (value) => `\`${value}\``;
+
+export function buildProgress(profile) {
+  const data = Object.fromEntries(profile);
+  return STEPS.map(([text, labels]) => `${text}: ${labels.map((label) => code(data[label])).join(" · ")}`);
 }
 
-// One at a time per channel: each run edits its message ten times.
+export function buildDoxEmbed(profile, { userId, name, avatarUrl }) {
+  return new EmbedBuilder()
+    .setColor(0xed4245)
+    .setTitle(name)
+    .setDescription(`<@${userId}>`)
+    .setThumbnail(avatarUrl)
+    .addFields(profile.map(([label, value]) => ({ name: label, value: code(value), inline: true })))
+    .setTimestamp();
+}
+
+// One at a time per channel, so two runs don't mix their messages.
 const busyChannels = new Set();
 
 export function registerDoxHandler() {
@@ -97,19 +108,27 @@ export function registerDoxHandler() {
     }
 
     const user = interaction.options.getUser("user", true);
-    const target = interaction.options.getMember("user")?.displayName ?? user.displayName;
+    // The server's own nickname and avatar, if they have one there.
+    const target = interaction.options.getMember("user") ?? user;
     const profile = buildFakeProfile();
-    const message = (shown) => ({ content: renderDox(target, profile, shown), allowedMentions: { parse: [] } });
+    const allowedMentions = { parse: [] };
 
     busyChannels.add(interaction.channelId);
     try {
-      await interaction.reply(message(0));
-      for (let shown = 1; shown <= profile.length; shown++) {
+      await interaction.reply({ content: `🔍 Searching for <@${user.id}>...`, allowedMentions });
+      for (const content of buildProgress(profile)) {
         await sleep(between(MIN_STEP_MS, MAX_STEP_MS));
-        await interaction.editReply(message(shown));
+        await interaction.followUp({ content, allowedMentions });
       }
+      await sleep(between(MIN_STEP_MS, MAX_STEP_MS));
+      const embed = buildDoxEmbed(profile, {
+        userId: user.id,
+        name: target.displayName,
+        avatarUrl: target.displayAvatarURL({ size: 512 }),
+      });
+      await interaction.followUp({ embeds: [embed], allowedMentions });
     } catch (error) {
-      // Someone deleted the message halfway: nothing left to edit.
+      // The channel was deleted halfway: nowhere left to post.
       if (!isGone(error)) throw error;
     } finally {
       busyChannels.delete(interaction.channelId);

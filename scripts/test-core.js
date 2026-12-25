@@ -9,7 +9,7 @@ import { SnowflakeUtil } from "discord.js";
 import ffmpegPath from "ffmpeg-static";
 import { splitMessage } from "../src/handlers/ask.js";
 import { sanitizeName } from "../src/handlers/codeStorage.js";
-import { buildFakeProfile, fakeCardNumber, passesLuhn, renderDox } from "../src/handlers/dox.js";
+import { buildDoxEmbed, buildFakeProfile, buildProgress, fakeCardNumber, passesLuhn } from "../src/handlers/dox.js";
 import { convertToGif } from "../src/handlers/gif.js";
 import { buildGifMessage, createGifSource } from "../src/handlers/gifReplies.js";
 import { listRoles } from "../src/handlers/info.js";
@@ -205,7 +205,7 @@ await check("/modupdates check: an update that couldn't be posted isn't 'nothing
 });
 
 // --- /dox
-await check("/dox: the data can't belong to anyone, and the message fits", () => {
+await check("/dox: the data can't belong to anyone, and all of it is shown", () => {
   assert.ok(passesLuhn("4111111111111111"));
   for (let i = 0; i < 500; i++) {
     assert.ok(!passesLuhn(fakeCardNumber().replaceAll(" ", "")));
@@ -216,9 +216,13 @@ await check("/dox: the data can't belong to anyone, and the message fits", () =>
     assert.match(data.Email, /^..\*{7}\d\d@/);
     assert.match(data.Address, /^\d\d\*\* /);
     assert.match(data.Password, /\*{6}/);
-    assert.ok(renderDox("x".repeat(32), profile, profile.length).length < 2000);
+    const progress = buildProgress(profile).join("\n");
+    for (const [label, value] of profile) assert.ok(progress.includes(`\`${value}\``), label);
   }
-  assert.equal(renderDox("a```b", buildFakeProfile(), 0).split("```").length, 3);
+  const avatarUrl = "https://cdn.discordapp.com/embed/avatars/0.png";
+  const embed = buildDoxEmbed(buildFakeProfile(), { userId: "1", name: "Someone", avatarUrl }).toJSON();
+  assert.equal(embed.thumbnail.url, avatarUrl);
+  assert.equal(embed.fields.length, 10);
 });
 
 // --- tickets

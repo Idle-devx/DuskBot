@@ -163,7 +163,7 @@ No requieren ningún permiso especial. Toda esta lógica vive en `src/handlers/i
 
 ### Doxeo falso
 
-`/dox user:[usuario]` — una broma: "encuentra" el nombre, la dirección, la tarjeta, etc. del usuario, línea por línea. Todo se inventa al azar con valores que no pueden ser de nadie (teléfonos 555, IPs reservadas, tarjetas inválidas, y dirección, correo y contraseña tapados en parte) y no se busca nada. El mensaje no avisa que es broma. Toda esta lógica vive en `src/handlers/dox.js`.
+`/dox user:[usuario]` — una broma: "encuentra" el nombre, la dirección, la tarjeta, etc. del usuario, mensaje por mensaje, y termina con una embed con todo y su foto de perfil. Todo se inventa al azar con valores que no pueden ser de nadie (teléfonos 555, IPs reservadas, tarjetas inválidas, y dirección, correo y contraseña tapados en parte) y no se busca nada. El mensaje no avisa que es broma. Toda esta lógica vive en `src/handlers/dox.js`.
 
 ### Publicaciones en foro
 
