@@ -1,32 +1,36 @@
 // /dox: a prank. "Finds" someone's personal data and reveals it line by line.
 // Nothing is looked up and nothing about the target is used except their
-// display name. Every value is one that can't belong to a real person: 555-01xx
-// phone numbers, IPs from the ranges reserved for documentation, example.com
-// addresses, streets in Springfield and card numbers with a wrong check digit.
+// display name. It should look believable, but no value may point to a real
+// person: phone numbers are 555-01xx (never assigned), IPs come from the ranges
+// reserved for documentation, card numbers have a wrong check digit, and the
+// house number, email and password are partly hidden.
 // Keep it that way when adding more.
 import { setTimeout as sleep } from "node:timers/promises";
 import { MessageFlags } from "discord.js";
 import { isGone } from "../lib/discord.js";
 import { onCommand } from "../lib/router.js";
 
-const STEP_MS = 1500;
+// Uneven pauses look more like a real search.
+const MIN_STEP_MS = 1100;
+const MAX_STEP_MS = 2600;
 
 const pick = (list) => list[Math.floor(Math.random() * list.length)];
 const between = (min, max) => min + Math.floor(Math.random() * (max - min + 1));
 const digits = (count) => Array.from({ length: count }, () => between(0, 9)).join("");
 
-const FIRST_NAMES = ["Eustaquio", "Bartholomew", "Gertrudis", "Wenceslao", "Mildred", "Cornelius", "Hermenegilda"];
-const LAST_NAMES = ["Pancracio", "Wigglesworth", "Cienfuegos", "Bumblethorpe", "Zapatero", "Picklesby", "Tragabuche"];
-const STREETS = ["Fake Street", "Evergreen Terrace", "Spooner Street", "Conch Street", "Elm Street"];
-const JOBS = ["Professional duck groomer", "Unpaid Discord mod", "Ice cream taster (fired)", "Minecraft landlord"];
-const SEARCHES = [
-  "how to get robux free no virus",
-  "is it legal to marry a pillow",
-  "how to look busy at work",
-  "why does my cat judge me",
-  "can you fail a personality test",
+const FIRST_NAMES = ["Daniel", "Carlos", "Andrea", "Kevin", "Sofia", "Miguel", "Laura", "Jason", "Diego", "Emily"];
+const LAST_NAMES = ["Ramirez", "Torres", "Miller", "Mendoza", "Carter", "Herrera", "Collins", "Vargas", "Reyes"];
+const STREETS = ["Maple Ave", "Oak St", "Cedar Ln", "Washington St", "Lincoln Ave", "Park Rd", "Hillcrest Dr"];
+const CITIES = [
+  { name: "Houston, TX", areaCode: "713" },
+  { name: "Phoenix, AZ", areaCode: "602" },
+  { name: "San Antonio, TX", areaCode: "210" },
+  { name: "Chicago, IL", areaCode: "312" },
+  { name: "Miami, FL", areaCode: "305" },
 ];
-const PASSWORDS = ["password123", "ilovemymom1", "qwerty_final_v2", "contraseña", "minecraft2011"];
+const PROVIDERS = ["Comcast Cable", "AT&T Internet", "Spectrum", "Verizon Fios", "Cox Communications"];
+const DEVICES = ["Windows 11, Chrome", "iPhone, Safari", "Android 15, Chrome", "Windows 10, Firefox"];
+const PASSWORD_STARTS = ["dra", "sol", "tig", "mar", "sha", "lun", "nic"];
 
 // Whether the last digit is the right check digit (every real card's is).
 export function passesLuhn(number) {
@@ -48,17 +52,18 @@ export function fakeCardNumber() {
 export function buildFakeProfile() {
   const first = pick(FIRST_NAMES);
   const last = pick(LAST_NAMES);
+  const city = pick(CITIES);
   return [
-    ["Name", `${first} ${last}`],
-    ["Age", String(between(43, 97))],
     ["IP", `${pick(["192.0.2", "198.51.100", "203.0.113"])}.${between(1, 254)}`],
-    ["Address", `${between(100, 999)} ${pick(STREETS)}, Springfield`],
-    ["Phone", `(555) 555-01${digits(2)}`],
-    ["Email", `${first}.${last}${between(1, 99)}@example.com`.toLowerCase()],
-    ["Job", pick(JOBS)],
-    ["Card", `${fakeCardNumber()}  CVV ${digits(3)}`],
-    ["Password", pick(PASSWORDS)],
-    ["Last search", pick(SEARCHES)],
+    ["Provider", pick(PROVIDERS)],
+    ["Device", pick(DEVICES)],
+    ["Name", `${first} ${last}`],
+    ["Age", String(between(18, 34))],
+    ["Address", `${between(10, 98)}** ${pick(STREETS)}, ${city.name}`],
+    ["Phone", `(${city.areaCode}) 555-01${digits(2)}`],
+    ["Email", `${first.slice(0, 2).toLowerCase()}*******${between(10, 99)}@${pick(["gmail.com", "outlook.com"])}`],
+    ["Password", `${pick(PASSWORD_STARTS)}******${digits(2)}`],
+    ["Card", `${fakeCardNumber()}  ${String(between(1, 12)).padStart(2, "0")}/${between(28, 31)}`],
   ];
 }
 
@@ -100,7 +105,7 @@ export function registerDoxHandler() {
     try {
       await interaction.reply(message(0));
       for (let shown = 1; shown <= profile.length; shown++) {
-        await sleep(STEP_MS);
+        await sleep(between(MIN_STEP_MS, MAX_STEP_MS));
         await interaction.editReply(message(shown));
       }
     } catch (error) {
