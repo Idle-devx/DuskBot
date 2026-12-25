@@ -56,7 +56,7 @@ Ver la sección "Project structure" en `README.md` para el detalle completo. En 
 
 ## Uso
 
-El bot tiene 10 comandos: `/ask`, `/gif`, `/info`, `/mod`, `/code`, `/close`, `/forum`, `/reactionrole`, `/modupdates` y `/setup`. La mayoría agrupa varias acciones, por ejemplo `/mod ban` o `/setup tickets`. Si usabas el bot antes de agruparlos:
+El bot tiene 11 comandos: `/ask`, `/gif`, `/info`, `/dox`, `/mod`, `/code`, `/close`, `/forum`, `/reactionrole`, `/modupdates` y `/setup`. La mayoría agrupa varias acciones, por ejemplo `/mod ban` o `/setup tickets`. Si usabas el bot antes de agruparlos:
 
 | Antes | Ahora |
 | --- | --- |
@@ -160,6 +160,10 @@ Borra la cantidad indicada de mensajes recientes del canal. Con `user`, solo bor
 - `/info avatar user:[opcional, por defecto vos mismo]` — publica el avatar de un usuario en tamaño completo.
 
 No requieren ningún permiso especial. Toda esta lógica vive en `src/handlers/info.js`.
+
+### Doxeo falso
+
+`/dox user:[usuario]` — una broma: "encuentra" el nombre, la dirección, la tarjeta, etc. del usuario, línea por línea. Todo se inventa al azar con valores que no pueden ser de nadie (teléfonos 555, IPs reservadas, tarjetas inválidas) y no se busca nada. El mensaje no avisa que es broma. Toda esta lógica vive en `src/handlers/dox.js`.
 
 ### Publicaciones en foro
 
